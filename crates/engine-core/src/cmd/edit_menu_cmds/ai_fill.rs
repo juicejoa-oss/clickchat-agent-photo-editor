@@ -91,6 +91,24 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
     let doc = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
     let doc_id = doc.id;
     let apply_label = label.clone();
+    // 영속 작업 큐: 앱을 껐다 켜도 지시와 결과가 남도록 작업 폴더에 기록한다.
+    // 기록 실패는 생성을 막지 않는다 (id가 None이면 그냥 진행).
+    let work_persist_id = crate::ai_queue::create(crate::ai_queue::NewAiJob {
+        label: label.clone(),
+        prompt: prompt.clone(),
+        quality: params["quality"].as_str().map(str::to_owned),
+        softness: Some(softness),
+        document_name: doc.name.clone(),
+        document_path: s.active().and_then(|st| st.path.clone()),
+        document_id: doc_id.0,
+        bounds: doc
+            .selection
+            .as_ref()
+            .map(|mask| mask.content_bounds().intersect(&doc.bounds()))
+            .filter(|b| !b.is_empty())
+            .map(|b| [b.x0, b.y0, b.x1, b.y1]),
+        reference_png: reference.clone(),
+    });
     // 비동기 큐: 문서를 잠그지 않는다. 사용자는 완료를 기다리지 않고 다음 영역을
     // 선택해 또 지시할 수 있고, 결과는 캡처한 문서에 새 레이어로 얹힌다.
     crate::jobs::run(
@@ -167,8 +185,11 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
             ctx.progress(0.15, "Muse가 생성 중");
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
             let encoded = encode_rgba(width as u32, height as u32, &rgba)?;
+            if let Some(persist_id) = &work_persist_id {
+                crate::ai_queue::save_input_png(persist_id, &encoded);
+            }
             let generated = if let Some(reference) = &reference {
-                run_comfy(&encoded, seed, ctx, |agent, image| {
+                run_comfy(&encoded, seed, ctx, work_persist_id.as_deref(), |agent, image| {
                     let reference_name = upload_image(agent, reference, &format!("photocraft-reference-{seed}.png"), seed)?;
                     ctx.check()?;
                     if model.bridge {
@@ -181,11 +202,11 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
                     Ok(graph)
                 })?
             } else if klein_model {
-                run_comfy(&encoded, seed, ctx, |_, image| {
+                run_comfy(&encoded, seed, ctx, work_persist_id.as_deref(), |_, image| {
                     Ok(klein::graph(image, &model.unet, &prompt, seed, [width, height], None))
                 })?
             } else {
-                generate(&encoded, &model, &prompt, seed, ctx)?
+                generate(&encoded, &model, &prompt, seed, ctx, work_persist_id.as_deref())?
             };
             let decoder = png::Decoder::new(std::io::Cursor::new(generated));
             let mut reader = decoder.read_info().map_err(network_error)?;
@@ -240,6 +261,13 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
                 }
             }
             ctx.check()?;
+            // 문서가 닫혀 레이어로 얹지 못해도 결과는 작업 폴더에 남는다.
+            if let Some(persist_id) = &work_persist_id {
+                let patch: Vec<u8> = pixels.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+                if let Ok(png) = encode_rgba(w as u32, h as u32, &patch) {
+                    crate::ai_queue::save_result_png(persist_id, &png, [rect.x0, rect.y0, rect.x1, rect.y1]);
+                }
+            }
             Ok((rect, pixels))
         },
         move |s, (rect, pixels)| {
@@ -349,8 +377,8 @@ fn read_json(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     serde_json::from_slice(&bytes).map_err(network_error)
 }
 
-fn generate(png: &[u8], model: &qwen::Model, prompt: &str, seed: u64, ctx: &crate::jobs::JobCtx) -> Result<Vec<u8>> {
-    run_comfy(png, seed, ctx, |agent, name| {
+fn generate(png: &[u8], model: &qwen::Model, prompt: &str, seed: u64, ctx: &crate::jobs::JobCtx, persist_id: Option<&str>) -> Result<Vec<u8>> {
+    run_comfy(png, seed, ctx, persist_id, |agent, name| {
         if model.bridge {
             Ok(qwen::bridge_graph(name, prompt, None))
         } else if qwen::is_21(&model.unet) {
@@ -377,7 +405,7 @@ fn upload_image(agent: &ureq::Agent, png: &[u8], filename: &str, seed: u64) -> R
     upload["name"].as_str().map(str::to_owned).ok_or_else(|| bad(CMD, "ComfyUI did not return the uploaded filename"))
 }
 
-fn run_comfy(png: &[u8], seed: u64, ctx: &crate::jobs::JobCtx, build_graph: impl FnOnce(&ureq::Agent, &str) -> Result<Value>) -> Result<Vec<u8>> {
+fn run_comfy(png: &[u8], seed: u64, ctx: &crate::jobs::JobCtx, persist_id: Option<&str>, build_graph: impl FnOnce(&ureq::Agent, &str) -> Result<Value>) -> Result<Vec<u8>> {
     let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).max_redirects(0).timeout_global(Some(Duration::from_secs(15))).build().into();
     let name = upload_image(&agent, png, &format!("photocraft-fill-{seed}.png"), seed)?;
     ctx.check()?;
@@ -397,6 +425,9 @@ fn run_comfy(png: &[u8], seed: u64, ctx: &crate::jobs::JobCtx, build_graph: impl
         .as_str()
         .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
         .ok_or_else(|| bad(CMD, format!("ComfyUI rejected the generation workflow: {}", queued["node_errors"])))?;
+    if let Some(persist_id) = persist_id {
+        crate::ai_queue::set_bridge_job_id(persist_id, id);
+    }
     let mut last_queue_check = None;
     let mut missing = 0;
     loop {

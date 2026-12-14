@@ -110,7 +110,7 @@ pub(in super::super) fn expand(s: &mut Session, params: &Value) -> Result<Value>
                     };
                     let request = format!("{edge_prompt} {prompt}");
                     let upload = encode_rgba(gw as u32, gh as u32, &upload)?;
-                    let output = super::run_comfy(&upload, seed, ctx, |_, image| {
+                    let output = super::run_comfy(&upload, seed, ctx, None, |_, image| {
                         let mut graph = super::klein::graph(image, &model.unet, &request, seed, [gw, gh], Some(crop));
                         graph["16"]["inputs"]["expand"] = json!(0);
                         Ok(graph)
@@ -134,12 +134,12 @@ pub(in super::super) fn expand(s: &mut Session, params: &Value) -> Result<Value>
                 combined
             } else {
                 let generated = if klein_model {
-                    super::run_comfy(&encoded, seed, ctx, |_, image| {
+                    super::run_comfy(&encoded, seed, ctx, None, |_, image| {
                         Ok(super::klein::graph(image, &model.unet, &guidance, seed, [gw, gh],
                             Some([x0, y0, x1 - x0, y1 - y0])))
                     })?
                 } else if qwen21 {
-                    super::run_comfy(&encoded, seed, ctx, |agent, image| {
+                    super::run_comfy(&encoded, seed, ctx, None, |agent, image| {
                         if model.bridge {
                             return Ok(qwen::bridge_graph(image, &guidance, None));
                         }
@@ -158,7 +158,7 @@ pub(in super::super) fn expand(s: &mut Session, params: &Value) -> Result<Value>
                         Ok(graph)
                     })?
                 } else {
-                    super::generate(&encoded, &model, &guidance, seed, ctx)?
+                    super::generate(&encoded, &model, &guidance, seed, ctx, None)?
                 };
                 let bytes = decode_expansion(generated, gw, gh)?;
                 if qwen21 || klein_model {

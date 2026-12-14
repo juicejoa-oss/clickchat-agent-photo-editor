@@ -2028,6 +2028,15 @@ impl Session {
                 rewrite(self, id, &mut params);
             }
         }
+        // 영속 AI 작업 큐: 막 만든 기록을 엔진 작업과 연결하거나, 인라인으로
+        // 끝난 작업의 종료 상태를 남긴다. 기록이 없으면 no-op이다.
+        if id == "edit.aiFill" {
+            match (&r, &pending) {
+                (Ok(_), Some(job)) => crate::ai_queue::claim_for_engine_job(job.id.0),
+                (Ok(_), None) => crate::ai_queue::claim_inline("done", None),
+                (Err(e), _) => crate::ai_queue::claim_inline("failed", Some(&e.to_string())),
+            }
+        }
         let out = match (r, pending) {
             (Err(e), Some(job)) => {
                 job.ctx.cancel();
@@ -2371,7 +2380,7 @@ impl Session {
         let mut info = job.info();
         info.state = state;
         info.result = result;
-        info.error = error;
+        info.error = error.clone();
         info.error_kind = error_kind.clone();
         if state == "done" {
             info.progress = 1.0;
@@ -2380,6 +2389,10 @@ impl Session {
         if self.jobs.recent.len() > RECENT {
             let extra = self.jobs.recent.len() - RECENT;
             self.jobs.recent.drain(..extra);
+        }
+        // 영속 AI 작업 큐에 종료 상태(완료/실패/취소)를 남긴다.
+        if job.command == "edit.aiFill" {
+            crate::ai_queue::finish_engine_job(job.id.0, state, error.as_deref());
         }
         self.jobs.events.push(JobEvent { id: job.id, command: job.command.clone(), label: job.label.clone(), document: job.doc, outcome, error: error_kind });
     }

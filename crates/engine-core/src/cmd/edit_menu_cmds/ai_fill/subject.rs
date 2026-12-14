@@ -53,7 +53,7 @@ fn segment(s: &mut Session, cutout: bool) -> Result<Value> {
             ctx.progress(0.15, "Finding foreground with BiRefNet Lite");
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
             let upload = encode_rgba(w as u32, h as u32, &input)?;
-            let mask = run_comfy(&upload, seed, ctx, |agent, name| {
+            let mask = run_comfy(&upload, seed, ctx, None, |agent, name| {
                 let info = read_json(agent.get(format!("{}/object_info/BiRefNetRMBG", server())).call().map_err(network_error)?)?;
                 let options = &info["BiRefNetRMBG"]["input"]["required"]["model"];
                 if !options[0].as_array().or_else(|| options[1]["options"].as_array()).is_some_and(|choices| choices.iter().any(|v| v.as_str() == Some(MODEL)))
