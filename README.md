@@ -497,3 +497,10 @@ Forks and modified versions must remove them.
 ## Star history
 
 [![Star History Chart](https://api.star-history.com/svg?repos=storytold/photocraft&type=Date&legend=top-left)](https://www.star-history.com/?repos=storytold%2Fphotocraft&type=date&legend=top-left)
+
+## 후원
+
+딸각 포토 에디터는 잔망이 뮤즈 연구소에서 만들고 있어요.
+개발을 응원하고 싶으시면 커피 한 잔 부탁드려요. ☕
+
+[Ko-fi에서 후원하기](https://ko-fi.com/janmangmuse)
