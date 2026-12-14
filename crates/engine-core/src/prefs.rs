@@ -335,6 +335,9 @@ pub struct General {
     pub auto_show_home_screen: bool,
     /// Desktop: check published stable releases once in the background at launch.
     pub automatically_check_updates: bool,
+    /// 딸각 AI 지시: 최근 지시 문구와 레퍼런스 이미지 경로 (최신순).
+    pub ai_fill_recent_prompts: Vec<String>,
+    pub ai_fill_recent_references: Vec<String>,
 }
 
 impl Default for General {
@@ -353,6 +356,8 @@ impl Default for General {
             use_legacy_free_transform: false,
             auto_show_home_screen: true,
             automatically_check_updates: true,
+            ai_fill_recent_prompts: Vec::new(),
+            ai_fill_recent_references: Vec::new(),
         }
     }
 }

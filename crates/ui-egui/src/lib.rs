@@ -50,6 +50,7 @@ pub mod i18n;
 mod icon_data;
 pub mod icons;
 mod import_data_set_dialog;
+pub mod ai_queue_ui;
 pub mod jobs_ui;
 pub(crate) mod last_brush;
 pub mod levels_clipping;

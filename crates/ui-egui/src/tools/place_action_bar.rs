@@ -183,6 +183,18 @@ fn contents(app: &mut PhotocraftApp, ui: &mut egui::Ui, cx: &mut TaskBarCx<'_>, 
         // On Background, Free Transform is greyed.
         let can_transform = not_indexed && !st.doc.is_background(active_id);
 
+        // 0. 딸각 AI 지시: 영역을 지목한 뒤 지시를 큐에 넣는다 (완료를 기다리지 않음).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let has_selection = st.doc.selection.as_ref().is_some_and(|mask| !mask.content_bounds().intersect(&st.doc.bounds()).is_empty());
+            if Button::new("AI 지시").icon(IconSpec::svg(IconId::new("wand_sparkles"))).enabled(has_selection).show(ui).clicked() {
+                set_active(app);
+                if let Err(e) = crate::menus::invoke(app, ctx, "edit.aiFill", json!({})) {
+                    crate::notices::error(app, e);
+                }
+            }
+        }
+
         // 1. Remove background (text button)
         if Button::new(tl!("Remove background")).icon(IconSpec::svg(IconId::new("scissors"))).enabled(can_remove).show(ui).clicked() {
             set_active(app);

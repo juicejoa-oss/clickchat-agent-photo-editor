@@ -10,8 +10,10 @@ pub struct Model {
 
 impl Model {
     pub fn from_params(params: &Value) -> Result<Self> {
+        // 모델 선택 UI는 없다. 백엔드는 Muse 브리지가 처리하므로, 모델이 없으면
+        // 레퍼런스 이미지를 지원하는 기본 그래프(Qwen 2.1 형태)를 쓴다.
         let unet = params["model"].as_str().filter(|name| supported_model(name))
-            .ok_or_else(|| bad(CMD, "Choose a Qwen or FLUX.2 Klein 4B GGUF model"))?;
+            .unwrap_or("qwen-image-2.1-turbo-q4_k_m.gguf");
         let lora = params["lora"].as_str()
             .filter(|name| !is_21(unet) && !is_klein(unet) && *name != NO_LORA && is_2511_lora(name))
             .map(str::to_owned);

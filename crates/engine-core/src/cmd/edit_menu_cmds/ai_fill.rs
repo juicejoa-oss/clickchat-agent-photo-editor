@@ -44,7 +44,6 @@ pub(super) fn available(s: &Session) -> std::result::Result<(), String> {
 
 pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
     available(s).map_err(EngineError::Other)?;
-    let label = "AI Fill";
     let model = qwen::Model::from_params(params)?;
     let klein_model = qwen::is_klein(&model.unet);
     let clean_reference = qwen::is_21(&model.unet) || klein_model;
@@ -79,16 +78,25 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
         None if prompt.contains("@image1") => return Err(bad(CMD, "Add a reference image to use @image1")),
         None => None,
     };
+    // 작업 큐 목록에 지시 내용이 보이도록 라벨에 지시를 담는다.
+    let label = {
+        let excerpt: String = prompt.chars().take(40).collect();
+        if prompt.chars().count() > 40 { format!("AI 지시: {excerpt}…") } else { format!("AI 지시: {excerpt}") }
+    };
     let softness = params["softness"].as_f64().unwrap_or(0.0);
     if !(0.0..=24.0).contains(&softness) {
         return Err(bad(CMD, "Result blur must be between 0 and 24 pixels"));
     }
     let max_side = max_input_side(params);
     let doc = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
+    let doc_id = doc.id;
+    let apply_label = label.clone();
+    // 비동기 큐: 문서를 잠그지 않는다. 사용자는 완료를 기다리지 않고 다음 영역을
+    // 선택해 또 지시할 수 있고, 결과는 캡처한 문서에 새 레이어로 얹힌다.
     crate::jobs::run(
         s,
-        label,
-        true,
+        &label,
+        false,
         move |ctx| {
             let selection = doc.selection.as_ref().ok_or_else(|| bad(CMD, "No selection"))?;
             let bounds = selection.content_bounds().intersect(&doc.bounds());
@@ -156,7 +164,7 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
                     rgba.push(255);
                 }
             }
-            ctx.progress(0.15, "Generating with Muse");
+            ctx.progress(0.15, "Muse가 생성 중");
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
             let encoded = encode_rgba(width as u32, height as u32, &rgba)?;
             let generated = if let Some(reference) = &reference {
@@ -232,16 +240,24 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
             Ok((rect, pixels))
         },
         move |s, (rect, pixels)| {
-            let id = s.edit(label, |doc, active| {
-                let mut layer = Layer::raster(doc.next_layer_name(label), PixelFormat::RGBA8);
+            // 작업 중 다른 문서로 옮겨갔어도 결과는 지시한 문서에 얹힌다.
+            let index = s.documents().iter().position(|st| st.doc.id == doc_id)
+                .ok_or_else(|| bad(CMD, "The document was closed before the AI job finished"))?;
+            let previous = s.active_index();
+            s.set_active(index);
+            let outcome = s.edit(&apply_label, |doc, active| {
+                let mut layer = Layer::raster(doc.next_layer_name("AI 지시 결과"), PixelFormat::RGBA8);
                 let surface = layer.surface_mut().ok_or_else(|| bad(CMD, "Could not create the result layer"))?;
                 surface.write_region(rect, &pixels);
                 surface.prune();
                 let id = doc.insert_above(None, layer);
                 *active = Some(id);
                 Ok(id)
-            })?;
-            Ok(json!({"layer": id.0}))
+            });
+            if let Some(previous) = previous {
+                s.set_active(previous.min(s.documents().len().saturating_sub(1)));
+            }
+            Ok(json!({"layer": outcome?.0}))
         },
     )
 }
@@ -386,7 +402,7 @@ fn run_comfy(png: &[u8], seed: u64, ctx: &crate::jobs::JobCtx, build_graph: impl
         let history = match agent.get(format!("{}/history/{id}", server())).call() {
             Ok(response) => read_json(response)?,
             Err(_) => {
-                ctx.progress(0.2, "Reconnecting to Muse bridge");
+                ctx.progress(0.2, "Muse 브리지 재연결 중");
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             }
@@ -423,10 +439,10 @@ fn run_comfy(png: &[u8], seed: u64, ctx: &crate::jobs::JobCtx, build_graph: impl
             {
                 if in_queue(&queue, "queue_running", id) {
                     missing = 0;
-                    ctx.progress(0.35, "Generating with Muse");
+                    ctx.progress(0.35, "Muse가 생성 중");
                 } else if in_queue(&queue, "queue_pending", id) {
                     missing = 0;
-                    ctx.progress(0.2, "Waiting for Muse");
+                    ctx.progress(0.2, "Muse 대기 중");
                 } else {
                     // History and queue are separate reads; check again across the completion race.
                     missing += 1;
