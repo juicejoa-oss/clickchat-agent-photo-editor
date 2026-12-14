@@ -171,7 +171,10 @@ pub fn toggle_button(ui: &mut egui::Ui) {
         .title_bar(false)
         .resizable(false)
         .show(ui.ctx(), |ui| {
-            if ui.button("뮤즈\n채팅").clicked()
+            let button = egui::Button::new(egui::RichText::new("💬\n뮤즈 채팅").size(16.0).strong())
+                .min_size(egui::vec2(72.0, 96.0))
+                .fill(ui.visuals().selection.bg_fill);
+            if ui.add(button).clicked()
                 && let Ok(mut st) = shared.lock()
             {
                 st.open = true;
@@ -225,7 +228,10 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             });
         });
         if st.connected == Some(false) {
-            ui.label(egui::RichText::new("브리지가 꺼져 있어요. 브리지를 실행하면 자동으로 연결됩니다.").color(ui.visuals().error_fg_color));
+            ui.label(egui::RichText::new("브리지가 꺼져 있어요.").color(ui.visuals().error_fg_color).strong());
+            ui.label("브리지 폴더에서 run-bridge.bat을 실행하세요. 검은 창이 뜨면 켜진 거예요. 그 창을 닫으면 연결이 끊깁니다.");
+            ui.label("ComfyUI가 켜져 있으면 같은 포트를 차지하니 먼저 종료해주세요.");
+            ui.label("브리지가 켜지면 이 패널이 자동으로 연결됩니다.");
         }
         ui.separator();
         let input_height = 76.0;

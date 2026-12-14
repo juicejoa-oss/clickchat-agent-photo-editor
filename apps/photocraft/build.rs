@@ -27,8 +27,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("cargo:rerun-if-changed=../../assets/app-icon/photocraft.ico");
-    println!("cargo:rerun-if-changed=../../assets/app-icon/photocraft-nightly.ico");
+    println!("cargo:rerun-if-changed=../../assets/app-icon/clickchat.ico");
+    println!("cargo:rerun-if-changed=../../assets/app-icon/clickchat.ico");
     println!("cargo:rerun-if-env-changed=PHOTOCRAFT_REQUIRE_WINRES");
     println!("cargo:rerun-if-changed=git_checkout.rs");
     git_checkout::emit();
