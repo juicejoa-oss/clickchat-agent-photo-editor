@@ -57,13 +57,14 @@ pub(super) fn tabs(app: &PhotocraftApp, ui: &mut egui::Ui) -> DocumentTabsOutput
         .filter_map(|i| {
             let st = docs.get(i)?;
             let zoom = app.ui.views.get(i).map_or(100.0, |v| v.zoom * 100.0);
-            Some(DocumentTab::new(DocTab::Doc(st.doc.id), tab_title_at(app, i, zoom)).modified(st.is_dirty()).spaced_mark(true))
+            let full = tab_title_at(app, i, zoom);
+            Some(DocumentTab::new(DocTab::Doc(st.doc.id), shorten_tab_title(&full)).modified(st.is_dirty()).spaced_mark(true).tooltip(full))
         })
         .collect();
     tabs.extend(
         crate::jobs_ui::open_tabs(app)
             .into_iter()
-            .map(|(job, name, fraction)| DocumentTab::new(DocTab::Opening(job), name).progress(fraction).close_label(tl!("Cancel opening"))),
+            .map(|(job, name, fraction)| DocumentTab::new(DocTab::Opening(job), shorten_name(&name)).progress(fraction).close_label(tl!("Cancel opening")).tooltip(name)),
     );
     let selected = app.jobs.focus.map(DocTab::Opening).or_else(|| main_canvas_document(app).and_then(|i| docs.get(i)).map(|st| DocTab::Doc(st.doc.id)));
     let mut strip =
@@ -231,6 +232,35 @@ pub(crate) fn tab_context_items(doc: DocId, index: usize, count: usize, has_path
         ("Open Document…", "file.open", json!({}), true),
         (crate::menus::reveal_label(), "file.revealInFinder", json!({"document": index}), has_path),
     ]
+}
+
+/// A tab title with its document name shortened, so long file names (camera and messenger
+/// exports) do not eat the whole strip when several photos are open: the first characters,
+/// an ellipsis and the extension, keeping the " @ zoom% (mode)" suffix. The full title goes
+/// in the tab's tooltip.
+pub(crate) fn shorten_tab_title(full: &str) -> String {
+    match full.split_once(" @ ") {
+        Some((name, rest)) => format!("{} @ {rest}", shorten_name(name)),
+        None => shorten_name(full),
+    }
+}
+
+/// `name` cut to a tab-sized label when it is long: head + "…" + extension (".jpg"), or
+/// head + "…" when there is no short extension to keep.
+pub(crate) fn shorten_name(name: &str) -> String {
+    const MAX: usize = 24;
+    if name.chars().count() <= MAX {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.chars().count() <= 5 => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    let head: String = stem.chars().take(16).collect();
+    match ext {
+        Some(ext) => format!("{head}….{ext}"),
+        None => format!("{}…", stem.chars().take(20).collect::<String>()),
+    }
 }
 
 /// Photoshop's tab title: "name @ 50% (Layer 1, RGB/8)" at `zoom` percent, with "(Layer 1, Layer Mask/8)" when the
