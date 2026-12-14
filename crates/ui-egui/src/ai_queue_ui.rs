@@ -21,6 +21,8 @@ struct QueueUiState {
     dirty: bool,
     /// 지시 고쳐 재시도 편집 중인 작업 id와 편집 중인 지시문.
     retry: Option<(String, String)>,
+    /// 펼쳐진 상태인지. 기본은 상태 요약만 작게 보인다.
+    expanded: bool,
 }
 
 fn state(ctx: &egui::Context) -> Arc<Mutex<QueueUiState>> {
@@ -71,15 +73,35 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         return;
     }
     let running = jobs.iter().filter(|job| job.state == "running").count();
-    let title = if running > 0 { format!("AI 작업 큐 — 실행 중 {running}개") } else { "AI 작업 큐".to_owned() };
+    let waiting = jobs.iter().filter(|job| job.state == "running" && job.progress <= 0.2).count();
+    let done = jobs.iter().filter(|job| job.state == "done").count()
+        + persisted.iter().filter(|job| job.state == "done").count();
+    let failed = jobs.iter().filter(|job| job.state == "failed").count()
+        + persisted.iter().filter(|job| matches!(job.state.as_str(), "failed" | "interrupted")).count();
+    let expanded = state.lock().map(|guard| guard.expanded).unwrap_or(false);
+    let title = "AI 작업 큐".to_owned();
     let has_finished = persisted.iter().any(|job| matches!(job.state.as_str(), "done" | "cancelled"));
     let mut action = None;
+    let mut toggle_expanded = false;
     egui::Window::new(title)
         .id(egui::Id::unique("ttalgak-ai-queue"))
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -48.0))
         .resizable(false)
-        .collapsible(true)
+        .collapsible(false)
+        .title_bar(false)
         .show(ui.ctx(), |ui| {
+            // 기본은 상태 요약만 작게. 클릭하면 펼쳐진다.
+            let summary = format!(
+                "AI 작업  대기 {waiting} · 실행 {running} · 완료 {done}{}  {}",
+                if failed > 0 { format!(" · 실패 {failed}") } else { String::new() },
+                if expanded { "▾" } else { "▸" }
+            );
+            if ui.small_button(summary).clicked() {
+                toggle_expanded = true;
+            }
+            if !expanded {
+                return;
+            }
             ui.set_max_width(360.0);
             for job in jobs.iter().rev().take(8) {
                 ui.horizontal(|ui| {
@@ -151,6 +173,11 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 }
             });
         });
+    if toggle_expanded
+        && let Ok(mut guard) = state.lock()
+    {
+        guard.expanded = !guard.expanded;
+    }
     // 편집 중인 지시문을 상태에 되돌려 놓는다 (다음 프레임에도 이어진다).
     if let Ok(mut guard) = state.lock()
         && guard.retry.is_some()
