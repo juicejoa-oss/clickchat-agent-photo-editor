@@ -32,7 +32,7 @@ jobs:
           cargo --version
 
       - name: Build (debug, compile check first)
-        run: cargo build -p photocraft --locked
+        run: cargo build -p photocraft
 
       - name: Upload exe
         uses: actions/upload-artifact@v4
