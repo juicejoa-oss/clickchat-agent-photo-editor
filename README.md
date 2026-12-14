@@ -1,4 +1,6 @@
-# 딸각 포토 에디터 (Ttalgak Photo Editor)
+# ClickChat Agent Photo Editor (클릭챗 에이전트 포토 에디터)
+
+Click to point. Chat to instruct. Your AI agent edits — even while you sleep.
 
 클릭해서 지목하고, 말로 지시하는 AI 사진 편집기.
 
@@ -500,7 +502,7 @@ Forks and modified versions must remove them.
 
 ## 후원
 
-딸각 포토 에디터는 잔망이 뮤즈 연구소에서 만들고 있어요.
+ClickChat Agent Photo Editor는 잔망이 뮤즈 연구소에서 만들고 있어요.
 개발을 응원하고 싶으시면 커피 한 잔 부탁드려요. ☕
 
 [Ko-fi에서 후원하기](https://ko-fi.com/janmangmuse)
