@@ -12,6 +12,7 @@ workspace = true
 failpoints = []
 
 [dependencies]
+png = "0.18"
 craft-tracked = { workspace = true }
 # `#[derive(PlainData)]` for the session areas held in `Tracked`.
 craft-ui-macros = { workspace = true }
@@ -92,4 +93,3 @@ wat = "1.228"
 
 # Palette PNGs at 1, 2 and 4 bits and with an eXIf chunk for the Color Table index tests
 # (the png 0.18 already in the tree).
-png = "0.18"

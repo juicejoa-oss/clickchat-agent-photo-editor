@@ -96,7 +96,7 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
             let grow = (bounds.width().min(bounds.height()) as usize).div_ceil(20).max(1);
             let context = (bounds.width().max(bounds.height()) as usize / 4).clamp(32, 128);
             let rect = bounds.inflate((grow + context) as i32).intersect(&doc.bounds());
-            let (w, h) = crate::fill_cmds::window_size(rect)?;
+            let (w, h) = crate::content_sampling::window_size(rect)?;
             if w.saturating_mul(h) > 16_000_000 {
                 return Err(bad(CMD, "Select a smaller region for AI Fill (up to 16 megapixels with context)."));
             }
@@ -106,7 +106,7 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
             let alignment = if clean_reference { 32 } else { 16 };
             let width = sw.max(64).next_multiple_of(alignment);
             let height = sh.max(64).next_multiple_of(alignment);
-            let cover = crate::fill_cmds::read_window_mask(selection, rect, &|| ctx.cancelled()).ok_or(EngineError::Cancelled)?;
+            let cover = crate::content_sampling::read_window_mask(selection, rect, &|| ctx.cancelled()).ok_or(EngineError::Cancelled)?;
             let (cover, alpha) = if klein_model {
                 let radius = (grow * 2).clamp(8, 80).min((bounds.width().min(bounds.height()) as usize / 4).max(1));
                 klein_feather_selection(&cover, w, h, radius)

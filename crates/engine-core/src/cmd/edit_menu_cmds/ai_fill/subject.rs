@@ -33,7 +33,7 @@ fn segment(s: &mut Session, cutout: bool) -> Result<Value> {
         true,
         move |ctx| {
             let rect = doc.bounds();
-            let (width, height) = crate::fill_cmds::window_size(rect)?;
+            let (width, height) = crate::content_sampling::window_size(rect)?;
             if width.saturating_mul(height) > 16_000_000 {
                 return Err(EngineError::Other("BiRefNet currently supports images up to 16 megapixels".into()));
             }
