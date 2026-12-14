@@ -64,6 +64,8 @@ web-time = { workspace = true }
 # RAW Develop's Done moves raws marked for deletion to the system's trash (`platform-trash`).
 craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "platform-trash"] }
 rayon = { workspace = true }
+# 딸각 뮤즈 채팅 패널이 로컬 Muse 브리지와 HTTP로 통신한다 (engine-core와 같은 버전).
+ureq = { version = "3.5", default-features = false }
 # Safe native UI-language APIs (Windows/macOS); no subprocess or web dependency.
 sys-locale = "=0.3.2"
 

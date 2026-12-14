@@ -1,0 +1,284 @@
+//! 딸각 뮤즈 채팅 패널: 편집기 오른쪽에 도킹되는 네이티브 채팅.
+//!
+//! 크롬 확장프로그램 사이드 패널처럼, 클릭 지목 지시와 Muse와의 대화가
+//! 한 화면에 공존한다. 메시지는 로컬 Muse 브리지의 채팅 큐
+//! (`POST /muse/chat`)에 들어가고, 답변은 폴링으로 받아 패널에 표시한다.
+//! 브리지가 꺼져 있으면 연결 안 됨 상태를 보여준다.
+//!
+//! 프로토콜 (~/workspace/muse-bridge/bridge.py):
+//!   GET  /muse/ping        연결 확인
+//!   POST /muse/chat        {"message", "context"} -> {"id", "state"}
+//!   GET  /muse/chat/<id>   {"state": pending|done, "reply"}
+
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::PhotocraftApp;
+
+#[derive(Clone, PartialEq)]
+enum Role {
+    User,
+    Muse,
+    System,
+}
+
+struct Message {
+    role: Role,
+    text: String,
+}
+
+enum Event {
+    Ping(bool),
+    Reply(String),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct ChatState {
+    open: bool,
+    input: String,
+    messages: Vec<Message>,
+    /// 답변을 기다리는 메시지 수.
+    pending: usize,
+    /// None = 확인 중, Some(true) = 연결됨, Some(false) = 연결 안 됨.
+    connected: Option<bool>,
+    last_ping: Option<Instant>,
+    events: Option<Receiver<Event>>,
+    sender: Option<Sender<Event>>,
+}
+
+fn state(ctx: &egui::Context) -> Arc<Mutex<ChatState>> {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<ChatState>>>(egui::Id::unique("ttalgak-chat")).clone())
+}
+
+fn server() -> String {
+    let port = std::env::var("MUSE_BRIDGE_PORT")
+        .or_else(|_| std::env::var("PHOTOCRAFT_COMFY_PORT"))
+        .ok()
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port > 0)
+        .unwrap_or(8188);
+    format!("http://127.0.0.1:{port}")
+}
+
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder().proxy(None).max_redirects(0).timeout_global(Some(timeout)).build().into()
+}
+
+fn read_json(mut response: ureq::http::Response<ureq::Body>) -> Result<serde_json::Value, String> {
+    let bytes = response.body_mut().with_config().limit(1024 * 1024).read_to_vec().map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+fn ping(sender: Sender<Event>) {
+    std::thread::spawn(move || {
+        let ok = agent(Duration::from_secs(3)).get(format!("{}/muse/ping", server())).call().is_ok_and(|r| r.status().is_success());
+        let _ = sender.send(Event::Ping(ok));
+    });
+}
+
+/// 메시지를 브리지 채팅 큐에 넣고 답변이 올 때까지 폴링한다 (백그라운드 스레드).
+fn send_message(sender: Sender<Event>, message: String, context: serde_json::Value) {
+    std::thread::spawn(move || {
+        let result = (|| -> Result<String, String> {
+            let body = serde_json::json!({"message": message, "context": context});
+            let queued = read_json(
+                agent(Duration::from_secs(10))
+                    .post(format!("{}/muse/chat", server()))
+                    .header("Content-Type", "application/json")
+                    .send(body.to_string())
+                    .map_err(|e| e.to_string())?,
+            )?;
+            let id = queued["id"].as_str().filter(|id| !id.is_empty()).ok_or("브리지가 작업 id를 돌려주지 않았어요")?.to_owned();
+            let deadline = Instant::now() + Duration::from_secs(1800);
+            loop {
+                if Instant::now() > deadline {
+                    return Err("30분 안에 답변이 오지 않았어요. Muse가 큐를 확인하고 있는지 봐주세요.".to_owned());
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                let status = read_json(agent(Duration::from_secs(10)).get(format!("{}/muse/chat/{id}", server())).call().map_err(|e| e.to_string())?)?;
+                if status["state"].as_str() == Some("done") {
+                    return Ok(status["reply"].as_str().unwrap_or_default().to_owned());
+                }
+            }
+        })();
+        let _ = sender.send(match result {
+            Ok(reply) => Event::Reply(reply),
+            Err(error) => Event::Failed(error),
+        });
+    });
+}
+
+/// 현재 문서·선택 영역 맥락. 메시지와 함께 브리지로 간다.
+fn context(app: &PhotocraftApp) -> serde_json::Value {
+    match app.session.active() {
+        Some(st) => {
+            let doc = &st.doc;
+            let selection = doc.selection.as_ref().map(|mask| mask.content_bounds().intersect(&doc.bounds())).filter(|b| !b.is_empty());
+            serde_json::json!({
+                "document": doc.name,
+                "width": doc.size.width,
+                "height": doc.size.height,
+                "has_selection": selection.is_some(),
+                "selection_bounds": selection.map(|b| serde_json::json!({
+                    "x": b.x0, "y": b.y0, "width": b.width(), "height": b.height(),
+                })),
+            })
+        }
+        None => serde_json::json!({"document": null, "has_selection": false}),
+    }
+}
+
+fn drain_events(st: &mut ChatState) {
+    if st.events.is_none() {
+        let (sender, receiver) = channel();
+        st.sender = Some(sender);
+        st.events = Some(receiver);
+    }
+    let mut drained = Vec::new();
+    if let Some(events) = &st.events {
+        while let Ok(event) = events.try_recv() {
+            drained.push(event);
+        }
+    }
+    for event in drained {
+        match event {
+            Event::Ping(ok) => st.connected = Some(ok),
+            Event::Reply(reply) => {
+                st.pending = st.pending.saturating_sub(1);
+                st.connected = Some(true);
+                st.messages.push(Message { role: Role::Muse, text: reply });
+            }
+            Event::Failed(error) => {
+                st.pending = st.pending.saturating_sub(1);
+                st.messages.push(Message { role: Role::System, text: format!("전송 실패: {error}\n브리지가 켜져 있는지 확인해주세요.") });
+            }
+        }
+    }
+}
+
+/// 패널이 닫혀 있을 때 오른쪽 가장자리에 뜨는 토글 버튼.
+pub fn toggle_button(ui: &mut egui::Ui) {
+    let shared = state(ui.ctx());
+    let open = shared.lock().map(|st| st.open).unwrap_or(false);
+    if open {
+        return;
+    }
+    egui::Window::new("뮤즈 채팅 열기")
+        .id(egui::Id::unique("ttalgak-chat-toggle"))
+        .anchor(egui::Align2::RIGHT_CENTER, egui::vec2(-8.0, 0.0))
+        .title_bar(false)
+        .resizable(false)
+        .show(ui.ctx(), |ui| {
+            if ui.button("뮤즈\n채팅").clicked()
+                && let Ok(mut st) = shared.lock()
+            {
+                st.open = true;
+                st.last_ping = None;
+            }
+        });
+}
+
+/// 본문 레이아웃 안에 오른쪽 도킹 패널을 그린다. 열려 있을 때만 캔버스를 밀어낸다.
+pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
+    let shared = state(ui.ctx());
+    let open = shared.lock().map(|st| st.open).unwrap_or(false);
+    if !open {
+        return;
+    }
+    // 이벤트 수신과 연결 확인은 패널이 열려 있는 동안만 돈다.
+    if let Ok(mut st) = shared.lock() {
+        drain_events(&mut st);
+        let ping_due = st.last_ping.is_none_or(|at| at.elapsed() > Duration::from_secs(5));
+        if ping_due {
+            st.last_ping = Some(Instant::now());
+            if let Some(sender) = st.sender.clone() {
+                ping(sender);
+            }
+        }
+        if st.pending > 0 || st.connected.is_none() {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+    }
+    let context = context(app);
+    egui::Panel::right("ttalgak-chat-panel").resizable(true).default_size(320.0).size_range(240.0..=560.0).show(ui, |ui| {
+        let Ok(mut st) = shared.lock() else { return };
+        ui.horizontal(|ui| {
+            ui.heading("뮤즈 채팅");
+            let (dot, label) = match st.connected {
+                Some(true) => ("●", "브리지 연결됨"),
+                Some(false) => ("●", "브리지 연결 안 됨"),
+                None => ("○", "연결 확인 중"),
+            };
+            let color = match st.connected {
+                Some(true) => ui.visuals().hyperlink_color,
+                Some(false) => ui.visuals().error_fg_color,
+                None => ui.visuals().weak_text_color(),
+            };
+            ui.label(egui::RichText::new(dot).color(color));
+            ui.label(label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("닫기").clicked() {
+                    st.open = false;
+                }
+            });
+        });
+        if st.connected == Some(false) {
+            ui.label(egui::RichText::new("브리지가 꺼져 있어요. 브리지를 실행하면 자동으로 연결됩니다.").color(ui.visuals().error_fg_color));
+        }
+        ui.separator();
+        let input_height = 76.0;
+        let messages_height = (ui.available_height() - input_height).max(80.0);
+        egui::ScrollArea::vertical().max_height(messages_height).stick_to_bottom(true).show(ui, |ui| {
+            if st.messages.is_empty() {
+                ui.label("사진에 대해 무엇이든 물어보거나 지시해보세요. 선택한 영역이 있으면 함께 전달돼요.");
+            }
+            for message in &st.messages {
+                let (who, fill) = match message.role {
+                    Role::User => ("나", ui.visuals().selection.bg_fill),
+                    Role::Muse => ("뮤즈", ui.visuals().faint_bg_color),
+                    Role::System => ("안내", ui.visuals().warn_fg_color.gamma_multiply(0.25)),
+                };
+                ui.label(egui::RichText::new(who).strong().small());
+                egui::Frame::new().fill(fill).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                    ui.label(&message.text);
+                });
+                ui.add_space(6.0);
+            }
+            if st.pending > 0 {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("뮤즈가 답변 중이에요… (대기 {}개)", st.pending));
+                });
+            }
+        });
+        ui.separator();
+        let mut send = false;
+        ui.horizontal(|ui| {
+            let edit = egui::TextEdit::multiline(&mut st.input)
+                .hint_text("메시지를 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)")
+                .desired_rows(2)
+                .desired_width(ui.available_width() - 64.0);
+            let response = ui.add(edit);
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+            if response.has_focus() && enter {
+                send = true;
+            }
+            if ui.button("전송").clicked() {
+                send = true;
+            }
+        });
+        if send {
+            let message = st.input.trim().to_owned();
+            if !message.is_empty() {
+                st.input.clear();
+                st.messages.push(Message { role: Role::User, text: message.clone() });
+                st.pending += 1;
+                if let Some(sender) = st.sender.clone() {
+                    send_message(sender, message, context.clone());
+                }
+            }
+        }
+    });
+}
