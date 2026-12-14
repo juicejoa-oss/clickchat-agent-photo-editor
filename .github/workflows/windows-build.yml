@@ -1,0 +1,42 @@
+name: Windows build
+
+# 딸각 포토 에디터 첫 빌드 검증용 최소 워크플로.
+# 원본 PhotoCraft 워크플로는 .github/upstream-workflows/ 에 보관만 하고 실행하지 않는다.
+# (스케줄·서명·Sonar 등 원본 조직 전제라 공개 저장소에서 그대로 돌리면 실패/낭비가 된다.)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml 의 채널을 rustup 이 그대로 설치한다.
+      - name: Show toolchain
+        run: |
+          rustup show
+          cargo --version
+
+      - name: Build (debug, compile check first)
+        run: cargo build -p photocraft --locked
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ttalgak-photo-editor-windows-debug
+          path: target/debug/photocraft.exe
+          if-no-files-found: error
