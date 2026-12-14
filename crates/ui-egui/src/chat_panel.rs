@@ -62,6 +62,113 @@ fn server() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+/// 내장 브리지 스크립트. 편집기가 창 없이 백그라운드로 실행한다.
+#[cfg(not(target_arch = "wasm32"))]
+const BRIDGE_PY: &str = include_str!("../../../assets/bridge/bridge.py");
+
+#[cfg(not(target_arch = "wasm32"))]
+static BRIDGE_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+#[cfg(not(target_arch = "wasm32"))]
+static BRIDGE_AUTOSTART_CHECKED: std::sync::Once = std::sync::Once::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bridge_dir() -> Option<std::path::PathBuf> {
+    photocraft_engine::ai_queue::queue_dir()
+        .and_then(|dir| dir.parent().map(|parent| parent.join("bridge")))
+        .or_else(|| Some(std::env::temp_dir().join("clickchat-bridge")))
+}
+
+/// 브리지를 콘솔 창 없이 백그라운드로 시작한다. 이미 돌고 있으면 아무것도 안 한다.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_bridge() -> Result<(), String> {
+    if let Ok(mut guard) = BRIDGE_CHILD.lock() {
+        if let Some(child) = guard.as_mut() {
+            if child.try_wait().ok().flatten().is_none() {
+                return Ok(());
+            }
+            *guard = None;
+        }
+    }
+    let dir = bridge_dir().ok_or("브리지 폴더를 찾을 수 없어요")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let script = dir.join("bridge.py");
+    std::fs::write(&script, BRIDGE_PY).map_err(|e| e.to_string())?;
+    let port = std::env::var("MUSE_BRIDGE_PORT").unwrap_or_else(|_| "8188".to_owned());
+    // pythonw/pyw는 Windows에서 콘솔 창을 띄우지 않는다.
+    let candidates: &[(&str, &[&str])] = if cfg!(windows) {
+        &[("pythonw", &[]), ("pyw", &["-3"]), ("python", &[]), ("py", &["-3"])]
+    } else {
+        &[("python3", &[]), ("python", &[])]
+    };
+    let mut last_error = String::new();
+    for (program, args) in candidates {
+        let mut command = std::process::Command::new(program);
+        command
+            .args(*args)
+            .arg(&script)
+            .current_dir(&dir)
+            .env("MUSE_BRIDGE_BACKEND", "folder")
+            .env("MUSE_BRIDGE_HOST", "0.0.0.0")
+            .env("MUSE_BRIDGE_PORT", &port)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        match command.spawn() {
+            Ok(child) => {
+                if let Ok(mut guard) = BRIDGE_CHILD.lock() {
+                    *guard = Some(child);
+                }
+                return Ok(());
+            }
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    Err(format!("Python을 찾을 수 없어 브리지를 시작하지 못했어요: {last_error}"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stop_bridge() {
+    if let Ok(mut guard) = BRIDGE_CHILD.lock()
+        && let Some(mut child) = guard.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bridge_autostart() -> bool {
+    bridge_dir().is_some_and(|dir| dir.join("autostart.txt").exists())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn set_bridge_autostart(on: bool) {
+    if let Some(dir) = bridge_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let flag = dir.join("autostart.txt");
+        if on {
+            let _ = std::fs::write(flag, "1");
+        } else {
+            let _ = std::fs::remove_file(flag);
+        }
+    }
+}
+
+/// 자동 실행이 켜져 있으면 앱 시작 후 한 번 브리지를 띄운다.
+#[cfg(not(target_arch = "wasm32"))]
+fn maybe_autostart_bridge() {
+    BRIDGE_AUTOSTART_CHECKED.call_once(|| {
+        if bridge_autostart() {
+            let _ = start_bridge();
+        }
+    });
+}
+
 fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder().proxy(None).max_redirects(0).timeout_global(Some(timeout)).build().into()
 }
@@ -160,6 +267,8 @@ fn drain_events(st: &mut ChatState) {
 
 /// 패널이 닫혀 있을 때 오른쪽 가장자리에 뜨는 토글 버튼.
 pub fn toggle_button(ui: &mut egui::Ui) {
+    #[cfg(not(target_arch = "wasm32"))]
+    maybe_autostart_bridge();
     let shared = state(ui.ctx());
     let open = shared.lock().map(|st| st.open).unwrap_or(false);
     if open {
@@ -229,9 +338,37 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 }
             });
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut autostart = bridge_autostart();
+            ui.horizontal(|ui| {
+                if st.connected == Some(true) {
+                    if ui.small_button("브리지 중지").clicked() {
+                        stop_bridge();
+                        st.connected = Some(false);
+                    }
+                } else if ui.small_button("브리지 시작").clicked() {
+                    match start_bridge() {
+                        Ok(()) => {
+                            st.last_ping = None;
+                            st.messages.push(Message {
+                                role: Role::System,
+                                text: "브리지를 백그라운드로 시작했어요. 잠시 후 자동으로 연결됩니다.".to_owned(),
+                            });
+                        }
+                        Err(error) => {
+                            st.messages.push(Message { role: Role::System, text: error });
+                        }
+                    }
+                }
+                if ui.checkbox(&mut autostart, "자동 실행").changed() {
+                    set_bridge_autostart(autostart);
+                }
+            });
+        }
         if st.connected == Some(false) {
             ui.label(egui::RichText::new("브리지가 꺼져 있어요.").color(ui.visuals().error_fg_color).strong());
-            ui.label("브리지 폴더에서 run-bridge.bat을 실행하세요. 검은 창이 뜨면 켜진 거예요. 그 창을 닫으면 연결이 끊깁니다.");
+            ui.label("위의 브리지 시작 버튼을 누르면 창 없이 백그라운드로 실행돼요.");
             ui.label("ComfyUI가 켜져 있으면 같은 포트를 차지하니 먼저 종료해주세요.");
             ui.label("브리지가 켜지면 이 패널이 자동으로 연결됩니다.");
         }

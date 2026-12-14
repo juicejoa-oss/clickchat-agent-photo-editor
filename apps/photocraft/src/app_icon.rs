@@ -66,7 +66,7 @@ fn in_app_bundle(exe: &std::path::Path) -> bool {
 #[cfg(target_os = "macos")]
 const PNG: &[u8] = include_bytes!("../../../assets/app-icon/clickchat-1024.png");
 #[cfg(not(target_os = "macos"))]
-const PNG: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.photocraft.png");
+const PNG: &[u8] = include_bytes!("../../../assets/app-icon/clickchat-1024.png");
 
 #[cfg(test)]
 mod tests {
