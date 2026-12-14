@@ -26,7 +26,7 @@ impl Model {
 
 /// Muse 브리지용 최소 그래프. 브리지는 LoadImage 노드의 파일명과
 /// 가장 긴 prompt 문자열만 읽으므로 그 둘만 담으면 된다.
-pub fn bridge_graph(image: &str, prompt: &str, reference: Option<&str>) -> Value {
+pub fn bridge_graph(image: &str, prompt: &str, reference: Option<&str>, mask: Option<&str>) -> Value {
     let mut graph = json!({
         "2": {"class_type": "LoadImage", "inputs": {"image": image}},
         "3": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "prompt": prompt, "image": ["2", 0]}},
@@ -35,6 +35,10 @@ pub fn bridge_graph(image: &str, prompt: &str, reference: Option<&str>) -> Value
     if let Some(reference) = reference {
         graph["30"] = json!({"class_type": "LoadImage", "inputs": {"image": reference}});
         graph["3"]["inputs"]["reference_image"] = json!(["30", 0]);
+    }
+    if let Some(mask) = mask {
+        graph["31"] = json!({"class_type": "LoadImage", "inputs": {"image": mask}});
+        graph["3"]["inputs"]["mask_image"] = json!(["31", 0]);
     }
     graph
 }
@@ -200,9 +204,10 @@ mod tests {
         })).unwrap();
         assert!(model.lora.is_none());
         assert!(!model.bridge);
-        let graph = bridge_graph("input.png", "Add a pearl necklace", Some("ref.png"));
+        let graph = bridge_graph("input.png", "Add a pearl necklace", Some("ref.png"), Some("mask.png"));
         assert_eq!(graph["2"]["inputs"]["image"], "input.png");
         assert_eq!(graph["30"]["inputs"]["image"], "ref.png");
+        assert_eq!(graph["31"]["inputs"]["image"], "mask.png");
         assert_eq!(graph["3"]["inputs"]["prompt"], "Add a pearl necklace");
     }
 }

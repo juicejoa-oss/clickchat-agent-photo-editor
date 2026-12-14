@@ -1,4 +1,4 @@
-use super::{EngineError, Layer, PixelFormat, Result, Session, Value, bad, json};
+use super::{EngineError, Layer, PixelFormat, Rect, Result, Session, Surface, Value, bad, json};
 use base64::Engine as _;
 use photocraft_algo::matting::gaussian_blur;
 use std::time::{Duration, Instant};
@@ -22,7 +22,14 @@ fn server() -> &'static str {
     })
 }
 
-fn max_input_side(params: &Value) -> f32 {
+fn max_input_side(params: &Value, bridge: bool) -> f32 {
+    // 브리지(Muse)는 맥락 이미지를 보고 편집하므로 더 큰 입력이 품질에 직결된다.
+    if bridge {
+        return match params["quality"].as_str() {
+            Some("fast") => 1024.0,
+            _ => 1536.0,
+        };
+    }
     match params["quality"].as_str() {
         Some("fast") => 640.0,
         Some("detail") => 768.0,
@@ -43,7 +50,16 @@ pub(super) fn available(s: &Session) -> std::result::Result<(), String> {
 }
 
 pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
-    available(s).map_err(EngineError::Other)?;
+    // 채팅 패널 지시처럼 선택 없이 전체 문서를 대상으로 할 수 있다.
+    let whole_document = params["wholeDocument"].as_bool() == Some(true);
+    if !whole_document {
+        available(s).map_err(EngineError::Other)?;
+    } else {
+        let doc = &s.active().ok_or(EngineError::NoDocument)?.doc;
+        if doc.pixel_format().mode != PixelFormat::RGBA8.mode || doc.depth != PixelFormat::RGBA8.sample {
+            return Err(EngineError::Other("AI Fill currently requires an 8-bit RGB document".into()));
+        }
+    }
     let model = qwen::Model::from_params(params)?;
     let klein_model = qwen::is_klein(&model.unet);
     let clean_reference = model.bridge || qwen::is_21(&model.unet) || klein_model;
@@ -87,8 +103,13 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
     if !(0.0..=24.0).contains(&softness) {
         return Err(bad(CMD, "Result blur must be between 0 and 24 pixels"));
     }
-    let max_side = max_input_side(params);
+    let max_side = max_input_side(params, model.bridge);
     let doc = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
+    let doc = if whole_document && doc.selection.as_ref().is_none_or(|mask| mask.content_bounds().intersect(&doc.bounds()).is_empty()) {
+        let mut owned = (*doc).clone();
+        owned.selection = Some(Surface::with_default(PixelFormat::GRAY8, &[1.0]));
+        std::sync::Arc::new(owned)
+    } else { doc };
     let doc_id = doc.id;
     let apply_label = label.clone();
     // 영속 작업 큐: 앱을 껐다 켜도 지시와 결과가 남도록 작업 폴더에 기록한다.
@@ -120,8 +141,17 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
             let bounds = selection.content_bounds().intersect(&doc.bounds());
             // Five percent on each edge adds about ten percent across the selection.
             let grow = (bounds.width().min(bounds.height()) as usize).div_ceil(20).max(1);
-            let context = (bounds.width().max(bounds.height()) as usize / 4).clamp(32, 128);
-            let rect = bounds.inflate((grow + context) as i32).intersect(&doc.bounds());
+            // 브리지 모드: 선택 영역의 2~3배 범위를 맥락으로 보낸다. 좁은 크롭만
+            // 생성하면 색감·조명이 어긋나고 경계 상자가 드러난다.
+            let rect = if model.bridge {
+                let pad_x = (bounds.width() as f32 * 0.75).ceil() as i32;
+                let pad_y = (bounds.height() as f32 * 0.75).ceil() as i32;
+                Rect { x0: bounds.x0 - pad_x, y0: bounds.y0 - pad_y, x1: bounds.x1 + pad_x, y1: bounds.y1 + pad_y }
+                    .intersect(&doc.bounds())
+            } else {
+                let context = (bounds.width().max(bounds.height()) as usize / 4).clamp(32, 128);
+                bounds.inflate((grow + context) as i32).intersect(&doc.bounds())
+            };
             let (w, h) = crate::content_sampling::window_size(rect)?;
             if w.saturating_mul(h) > 16_000_000 {
                 return Err(bad(CMD, "Select a smaller region for AI Fill (up to 16 megapixels with context)."));
@@ -133,8 +163,8 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
             let width = sw.max(64).next_multiple_of(alignment);
             let height = sh.max(64).next_multiple_of(alignment);
             let cover = crate::content_sampling::read_window_mask(selection, rect, &|| ctx.cancelled()).ok_or(EngineError::Cancelled)?;
-            let (cover, alpha) = if klein_model {
-                let radius = (grow * 2).clamp(8, 80).min((bounds.width().min(bounds.height()) as usize / 4).max(1));
+            let (cover, alpha) = if klein_model || model.bridge {
+                let radius = (grow * 2).clamp(8, 80).min((bounds.width().min(bounds.height()) as usize / 4).max(8));
                 klein_feather_selection(&cover, w, h, radius)
             } else {
                 feather_selection(&cover, w, h, grow)
@@ -185,6 +215,23 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
             ctx.progress(0.15, "Muse가 생성 중");
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
             let encoded = encode_rgba(width as u32, height as u32, &rgba)?;
+            // 브리지용 마스크: 맥락 이미지와 같은 크기, 흰색=바꿀 안쪽.
+            // 에이전트가 마스크 밖 원본을 유지하고 경계를 페더링해 합성한다.
+            let mask_png = if model.bridge {
+                let mut mask_rgba = Vec::with_capacity(width * height * 4);
+                for y in 0..height {
+                    for x in 0..width {
+                        let v = if x < sw && y < sh {
+                            let cx = (x * cw / sw).min(cw - 1);
+                            let cy = (y * ch / sh).min(ch - 1);
+                            cover[cy * cw + cx]
+                        } else { 0.0 };
+                        let byte = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                        mask_rgba.extend([byte, byte, byte, 255]);
+                    }
+                }
+                Some(encode_rgba(width as u32, height as u32, &mask_rgba)?)
+            } else { None };
             if let Some(persist_id) = &work_persist_id {
                 crate::ai_queue::save_input_png(persist_id, &encoded);
             }
@@ -193,7 +240,11 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
                     let reference_name = upload_image(agent, reference, &format!("photocraft-reference-{seed}.png"), seed)?;
                     ctx.check()?;
                     if model.bridge {
-                        return Ok(qwen::bridge_graph(image, &prompt, Some(&reference_name)));
+                        let mask_name = match &mask_png {
+                            Some(mask) => Some(upload_image(agent, mask, &format!("photocraft-mask-{seed}.png"), seed)?),
+                            None => None,
+                        };
+                        return Ok(qwen::bridge_graph(image, &prompt, Some(&reference_name), mask_name.as_deref()));
                     }
                     let prompt = prompt.replace("@image1", "<image2>");
                     let mut graph = qwen::graph_21(agent, image, &model.unet, &prompt, seed)?;
@@ -206,7 +257,7 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
                     Ok(klein::graph(image, &model.unet, &prompt, seed, [width, height], None))
                 })?
             } else {
-                generate(&encoded, &model, &prompt, seed, ctx, work_persist_id.as_deref())?
+                generate(&encoded, &model, &prompt, seed, ctx, work_persist_id.as_deref(), mask_png.as_deref())?
             };
             let decoder = png::Decoder::new(std::io::Cursor::new(generated));
             let mut reader = decoder.read_info().map_err(network_error)?;
@@ -377,10 +428,14 @@ fn read_json(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     serde_json::from_slice(&bytes).map_err(network_error)
 }
 
-fn generate(png: &[u8], model: &qwen::Model, prompt: &str, seed: u64, ctx: &crate::jobs::JobCtx, persist_id: Option<&str>) -> Result<Vec<u8>> {
+fn generate(png: &[u8], model: &qwen::Model, prompt: &str, seed: u64, ctx: &crate::jobs::JobCtx, persist_id: Option<&str>, mask_png: Option<&[u8]>) -> Result<Vec<u8>> {
     run_comfy(png, seed, ctx, persist_id, |agent, name| {
         if model.bridge {
-            Ok(qwen::bridge_graph(name, prompt, None))
+            let mask_name = match mask_png {
+                Some(mask) => Some(upload_image(agent, mask, &format!("photocraft-mask-{seed}.png"), seed)?),
+                None => None,
+            };
+            Ok(qwen::bridge_graph(name, prompt, None, mask_name.as_deref()))
         } else if qwen::is_21(&model.unet) {
             qwen::graph_21(agent, name, &model.unet, prompt, seed)
         } else {

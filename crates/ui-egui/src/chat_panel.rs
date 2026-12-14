@@ -205,6 +205,8 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     }
     let context = context(app);
+    let has_selection = context["has_selection"].as_bool() == Some(true);
+    let mut queue_prompt: Option<String> = None;
     egui::Panel::right("ttalgak-chat-panel").resizable(true).default_size(320.0).size_range(240.0..=560.0).show(ui, |ui| {
         let Ok(mut st) = shared.lock() else { return };
         ui.horizontal(|ui| {
@@ -261,6 +263,7 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         });
         ui.separator();
         let mut send = false;
+        let mut queue = false;
         ui.horizontal(|ui| {
             let edit = egui::TextEdit::multiline(&mut st.input)
                 .hint_text("메시지를 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)")
@@ -275,6 +278,11 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 send = true;
             }
         });
+        // 채팅 지시를 바로 AI 작업 큐에 넣는다. 선택 영역이 있으면 그 영역,
+        // 없으면 전체 문서를 대상으로 한다.
+        if ui.button(if has_selection { "AI 작업으로 넣기 (선택 영역)" } else { "AI 작업으로 넣기 (전체 사진)" }).clicked() {
+            queue = true;
+        }
         if send {
             let message = st.input.trim().to_owned();
             if !message.is_empty() {
@@ -286,5 +294,25 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 }
             }
         }
+        if queue {
+            let message = st.input.trim().to_owned();
+            if !message.is_empty() {
+                st.input.clear();
+                st.messages.push(Message { role: Role::User, text: message.clone() });
+                st.messages.push(Message {
+                    role: Role::System,
+                    text: "AI 작업 큐에 넣었어요. 완료되면 새 레이어로 얹힙니다.".to_owned(),
+                });
+                queue_prompt = Some(message);
+            }
+        }
     });
+    if let Some(prompt) = queue_prompt {
+        let params = serde_json::json!({"prompt": prompt, "wholeDocument": !has_selection});
+        if let Err(error) = crate::menus::invoke(app, ui.ctx(), "edit.aiFill", params) {
+            if let Ok(mut st) = shared.lock() {
+                st.messages.push(Message { role: Role::System, text: format!("작업 큐에 넣지 못했어요: {error}") });
+            }
+        }
+    }
 }

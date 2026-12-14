@@ -31,7 +31,7 @@ pub(in super::super) fn expand(s: &mut Session, params: &Value) -> Result<Value>
     let prompt = params["prompt"].as_str().unwrap_or("").trim().to_owned();
     let delete_pixels = params["deleteCroppedPixels"].as_bool().unwrap_or(false);
     let (w, h) = (width as usize, height as usize);
-    let scale = (super::max_input_side(params) / w.max(h) as f32).min(1.0);
+    let scale = (super::max_input_side(params, model.bridge) / w.max(h) as f32).min(1.0);
     let (sw, sh) = ((w as f32 * scale).round().max(1.0) as usize, (h as f32 * scale).round().max(1.0) as usize);
     let qwen21 = model.bridge || qwen::is_21(&model.unet);
     let klein_model = qwen::is_klein(&model.unet);
@@ -141,7 +141,7 @@ pub(in super::super) fn expand(s: &mut Session, params: &Value) -> Result<Value>
                 } else if qwen21 {
                     super::run_comfy(&encoded, seed, ctx, None, |agent, image| {
                         if model.bridge {
-                            return Ok(qwen::bridge_graph(image, &guidance, None));
+                            return Ok(qwen::bridge_graph(image, &guidance, None, None));
                         }
                         let mut graph = qwen::graph_21(agent, image, &model.unet, &guidance, seed)?;
                         // The text encoder sees only the original content. The sampler gets a
@@ -158,7 +158,7 @@ pub(in super::super) fn expand(s: &mut Session, params: &Value) -> Result<Value>
                         Ok(graph)
                     })?
                 } else {
-                    super::generate(&encoded, &model, &guidance, seed, ctx, None)?
+                    super::generate(&encoded, &model, &guidance, seed, ctx, None, None)?
                 };
                 let bytes = decode_expansion(generated, gw, gh)?;
                 if qwen21 || klein_model {
