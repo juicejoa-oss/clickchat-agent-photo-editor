@@ -33,7 +33,7 @@ pub(in super::super) fn expand(s: &mut Session, params: &Value) -> Result<Value>
     let (w, h) = (width as usize, height as usize);
     let scale = (super::max_input_side(params) / w.max(h) as f32).min(1.0);
     let (sw, sh) = ((w as f32 * scale).round().max(1.0) as usize, (h as f32 * scale).round().max(1.0) as usize);
-    let qwen21 = qwen::is_21(&model.unet);
+    let qwen21 = model.bridge || qwen::is_21(&model.unet);
     let klein_model = qwen::is_klein(&model.unet);
     // For vertical extension, protect the retained raster and sample each open edge independently.
     let directional = klein_model && kept.x0 == rect.x0 && kept.x1 == rect.x1;
@@ -140,6 +140,9 @@ pub(in super::super) fn expand(s: &mut Session, params: &Value) -> Result<Value>
                     })?
                 } else if qwen21 {
                     super::run_comfy(&encoded, seed, ctx, |agent, image| {
+                        if model.bridge {
+                            return Ok(qwen::bridge_graph(image, &guidance, None));
+                        }
                         let mut graph = qwen::graph_21(agent, image, &model.unet, &guidance, seed)?;
                         // The text encoder sees only the original content. The sampler gets a
                         // separate full-size latent with edge colors and an explicit noise mask.

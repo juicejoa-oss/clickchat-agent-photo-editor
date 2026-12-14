@@ -6,19 +6,37 @@ pub const NO_LORA: &str = "none";
 pub struct Model {
     pub unet: String,
     pub lora: Option<String>,
+    /// 모델 파라미터가 없으면 Muse 브리지 모드다. 브리지는 그래프에서
+    /// 프롬프트와 업로드 이미지 파일명만 추출하므로 모델 검증이 필요 없다.
+    pub bridge: bool,
 }
 
 impl Model {
     pub fn from_params(params: &Value) -> Result<Self> {
-        // 모델 선택 UI는 없다. 백엔드는 Muse 브리지가 처리하므로, 모델이 없으면
-        // 레퍼런스 이미지를 지원하는 기본 그래프(Qwen 2.1 형태)를 쓴다.
-        let unet = params["model"].as_str().filter(|name| supported_model(name))
-            .unwrap_or("qwen-image-2.1-turbo-q4_k_m.gguf");
+        // 모델 선택 UI는 없다. 모델이 지정되지 않으면 브리지용 최소 그래프를
+        // 쓰고, 실제 ComfyUI 모델 그래프(Qwen 등)는 만들지 않는다.
+        let specified = params["model"].as_str().filter(|name| supported_model(name));
+        let unet = specified.unwrap_or("qwen-image-2.1-turbo-q4_k_m.gguf");
         let lora = params["lora"].as_str()
             .filter(|name| !is_21(unet) && !is_klein(unet) && *name != NO_LORA && is_2511_lora(name))
             .map(str::to_owned);
-        Ok(Self { unet: unet.to_owned(), lora })
+        Ok(Self { unet: unet.to_owned(), lora, bridge: specified.is_none() })
     }
+}
+
+/// Muse 브리지용 최소 그래프. 브리지는 LoadImage 노드의 파일명과
+/// 가장 긴 prompt 문자열만 읽으므로 그 둘만 담으면 된다.
+pub fn bridge_graph(image: &str, prompt: &str, reference: Option<&str>) -> Value {
+    let mut graph = json!({
+        "2": {"class_type": "LoadImage", "inputs": {"image": image}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "prompt": prompt, "image": ["2", 0]}},
+        "8": {"class_type": "PreviewImage", "inputs": {"images": ["2", 0]}}
+    });
+    if let Some(reference) = reference {
+        graph["30"] = json!({"class_type": "LoadImage", "inputs": {"image": reference}});
+        graph["3"]["inputs"]["reference_image"] = json!(["30", 0]);
+    }
+    graph
 }
 
 #[derive(Default)]
@@ -172,12 +190,19 @@ mod tests {
 
     #[test]
     fn restrict_models_and_keep_lightning_on_2511() {
-        assert!(Model::from_params(&json!({"checkpoint": "old-inpaint.safetensors"})).is_err());
-        assert!(Model::from_params(&json!({"model": "other.gguf"})).is_err());
+        // 모델이 없거나 지원되지 않으면 브리지 모드로 떨어진다.
+        assert!(Model::from_params(&json!({"checkpoint": "old-inpaint.safetensors"})).unwrap().bridge);
+        assert!(Model::from_params(&json!({"model": "other.gguf"})).unwrap().bridge);
+        assert!(Model::from_params(&json!({})).unwrap().bridge);
         let model = Model::from_params(&json!({
             "model": "Qwen-Image-2.1-Q8.gguf",
             "lora": "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors"
         })).unwrap();
         assert!(model.lora.is_none());
+        assert!(!model.bridge);
+        let graph = bridge_graph("input.png", "Add a pearl necklace", Some("ref.png"));
+        assert_eq!(graph["2"]["inputs"]["image"], "input.png");
+        assert_eq!(graph["30"]["inputs"]["image"], "ref.png");
+        assert_eq!(graph["3"]["inputs"]["prompt"], "Add a pearl necklace");
     }
 }

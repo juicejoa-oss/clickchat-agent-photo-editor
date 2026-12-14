@@ -46,7 +46,7 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
     available(s).map_err(EngineError::Other)?;
     let model = qwen::Model::from_params(params)?;
     let klein_model = qwen::is_klein(&model.unet);
-    let clean_reference = qwen::is_21(&model.unet) || klein_model;
+    let clean_reference = model.bridge || qwen::is_21(&model.unet) || klein_model;
     let prompt = params["prompt"]
         .as_str()
         .map(str::trim)
@@ -62,7 +62,7 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
     } else {
         prompt
     };
-    if !qwen::is_21(&model.unet) && params["referencePng"].as_str().is_some_and(|value| !value.is_empty()) {
+    if !model.bridge && !qwen::is_21(&model.unet) && params["referencePng"].as_str().is_some_and(|value| !value.is_empty()) {
         return Err(bad(CMD, "Reference images are only available for Qwen Image 2.1"));
     }
     let reference = match params["referencePng"].as_str().filter(|value| !value.is_empty()) {
@@ -171,6 +171,9 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
                 run_comfy(&encoded, seed, ctx, |agent, image| {
                     let reference_name = upload_image(agent, reference, &format!("photocraft-reference-{seed}.png"), seed)?;
                     ctx.check()?;
+                    if model.bridge {
+                        return Ok(qwen::bridge_graph(image, &prompt, Some(&reference_name)));
+                    }
                     let prompt = prompt.replace("@image1", "<image2>");
                     let mut graph = qwen::graph_21(agent, image, &model.unet, &prompt, seed)?;
                     graph["3"]["inputs"]["images.image_2"] = json!(["30",0]);
@@ -348,7 +351,9 @@ fn read_json(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
 
 fn generate(png: &[u8], model: &qwen::Model, prompt: &str, seed: u64, ctx: &crate::jobs::JobCtx) -> Result<Vec<u8>> {
     run_comfy(png, seed, ctx, |agent, name| {
-        if qwen::is_21(&model.unet) {
+        if model.bridge {
+            Ok(qwen::bridge_graph(name, prompt, None))
+        } else if qwen::is_21(&model.unet) {
             qwen::graph_21(agent, name, &model.unet, prompt, seed)
         } else {
             Ok(qwen::graph(name, &model.unet, model.lora.as_deref(), prompt, seed, qwen::supports_kj(agent, &model.unet)))
