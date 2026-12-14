@@ -103,7 +103,7 @@ pub static CATALOG: &[(&[&str], &str, Option<&str>, &str)] = &[
     (&["Edit"], "Fill…", Some("Shift+F5"), "edit.fill"),
     (&["Edit"], "Stroke…", None, "edit.stroke"),
     (&["Edit"], "Content-Aware Fill…", None, "edit.contentAwareFill"),
-    (&["Edit"], "AI 지시 (Muse)…", None, "edit.aiFill"),
+    (&["Edit"], "AI instruction (Muse)…", None, "edit.aiFill"),
     (&["Edit"], "배경 제거 (Muse)", None, "edit.aiRemoveBackground"),
     (&["Edit"], "---", None, "---"),
     (&["Edit"], "Content-Aware Scale", Some("Cmd+Alt+Shift+C"), "edit.contentAwareScale"),

@@ -472,6 +472,13 @@ pub fn t(s: &str) -> &str {
     tr(current(), s)
 }
 
+/// ClickChat strings that are not in the craft-i18n catalogs yet: English is the
+/// key (and goes through the catalog like everything else), Korean is the local
+/// overlay until the rows land in craft-i18n. Other languages get English.
+pub fn t2<'a>(english: &'a str, korean: &'a str) -> &'a str {
+    if current().code() == "ko" { korean } else { t(english) }
+}
+
 /// Translate an English UI string; unknown strings come back unchanged.
 pub fn tr(lang: Lang, s: &str) -> &str {
     lang.i18n().t(lang.lang, s)

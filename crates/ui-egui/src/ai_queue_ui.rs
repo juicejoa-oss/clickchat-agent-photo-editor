@@ -40,12 +40,12 @@ enum Action {
 
 fn state_label(state: &str) -> &str {
     match state {
-        "queued" => "대기 중",
-        "running" => "실행 중",
-        "done" => "완료",
-        "failed" => "실패",
-        "cancelled" => "취소됨",
-        "interrupted" => "중단됨",
+        "queued" => crate::i18n::t2("Queued", "대기 중"),
+        "running" => crate::i18n::t2("Running", "실행 중"),
+        "done" => crate::i18n::t2("Done", "완료"),
+        "failed" => crate::i18n::t2("Failed", "실패"),
+        "cancelled" => crate::i18n::t2("Cancelled", "취소됨"),
+        "interrupted" => crate::i18n::t2("Interrupted", "중단됨"),
         other => other,
     }
 }
@@ -79,7 +79,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let failed = jobs.iter().filter(|job| job.state == "failed").count()
         + persisted.iter().filter(|job| matches!(job.state.as_str(), "failed" | "interrupted")).count();
     let expanded = state.lock().map(|guard| guard.expanded).unwrap_or(false);
-    let title = "AI 작업 큐".to_owned();
+    let title = crate::i18n::t2("AI job queue", "AI 작업 큐").to_owned();
     let has_finished = persisted.iter().any(|job| matches!(job.state.as_str(), "done" | "cancelled"));
     let mut action = None;
     let mut toggle_expanded = false;
@@ -91,11 +91,19 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         .title_bar(false)
         .show(ui.ctx(), |ui| {
             // 기본은 상태 요약만 작게. 클릭하면 펼쳐진다.
-            let summary = format!(
-                "AI 작업  대기 {waiting} · 실행 {running} · 완료 {done}{}  {}",
-                if failed > 0 { format!(" · 실패 {failed}") } else { String::new() },
-                if expanded { "▾" } else { "▸" }
-            );
+            let summary = if crate::i18n::current().code() == "ko" {
+                format!(
+                    "AI 작업  대기 {waiting} · 실행 {running} · 완료 {done}{}  {}",
+                    if failed > 0 { format!(" · 실패 {failed}") } else { String::new() },
+                    if expanded { "▾" } else { "▸" }
+                )
+            } else {
+                format!(
+                    "AI jobs  queued {waiting} · running {running} · done {done}{}  {}",
+                    if failed > 0 { format!(" · failed {failed}") } else { String::new() },
+                    if expanded { "▾" } else { "▸" }
+                )
+            };
             if ui.small_button(summary).clicked() {
                 toggle_expanded = true;
             }
@@ -106,12 +114,12 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             for job in jobs.iter().rev().take(8) {
                 ui.horizontal(|ui| {
                     let state = match job.state {
-                        "running" if job.progress <= 0.2 => "대기 중",
+                        "running" if job.progress <= 0.2 => crate::i18n::t2("Queued", "대기 중"),
                         other => state_label(other),
                     };
                     ui.label(state);
                     ui.label(&job.label);
-                    if job.state == "running" && ui.small_button("취소").clicked() {
+                    if job.state == "running" && ui.small_button(crate::i18n::t2("Cancel", "취소")).clicked() {
                         action = Some(Action::Cancel(job.id));
                     }
                 });
@@ -125,7 +133,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             if !persisted.is_empty() {
                 if !jobs.is_empty() {
                     ui.separator();
-                    ui.label("지난 작업 (앱을 껐다 켜도 남아요)");
+                    ui.label(crate::i18n::t2("Past jobs (kept across restarts)", "지난 작업 (앱을 껐다 켜도 남아요)"));
                 }
                 for job in persisted.iter().rev().take(10) {
                     ui.horizontal(|ui| {
@@ -136,16 +144,16 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         ui.label(egui::RichText::new(&job.document_name).weak());
                     }
                     if job.result_file.is_some() {
-                        ui.label(egui::RichText::new("결과 이미지가 작업 폴더에 저장돼 있어요").weak());
+                        ui.label(egui::RichText::new(crate::i18n::t2("Result image saved in the job folder", "결과 이미지가 작업 폴더에 저장돼 있어요")).weak());
                     }
                     if let Some(error) = &job.error {
                         ui.label(egui::RichText::new(error).color(ui.visuals().error_fg_color));
                     }
                     ui.horizontal(|ui| {
-                        if matches!(job.state.as_str(), "failed" | "interrupted" | "cancelled") && ui.small_button("지시 고쳐 재시도").clicked() {
+                        if matches!(job.state.as_str(), "failed" | "interrupted" | "cancelled") && ui.small_button(crate::i18n::t2("Edit instruction and retry", "지시 고쳐 재시도")).clicked() {
                             action = Some(Action::ToggleRetry(job.id.clone(), job.prompt.clone()));
                         }
-                        if job.is_terminal() && ui.small_button("지우기").clicked() {
+                        if job.is_terminal() && ui.small_button(crate::i18n::t2("Remove", "지우기")).clicked() {
                             action = Some(Action::Remove(job.id.clone()));
                         }
                     });
@@ -153,12 +161,12 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         && *retry_id == job.id
                     {
                         ui.add(egui::TextEdit::multiline(text).desired_rows(2).desired_width(330.0));
-                        ui.label(egui::RichText::new("지금 선택한 영역에 다시 넣어요.").weak());
+                        ui.label(egui::RichText::new(crate::i18n::t2("Re-queues into the current selection.", "지금 선택한 영역에 다시 넣어요.")).weak());
                         ui.horizontal(|ui| {
-                            if ui.small_button("다시 큐에 넣기").clicked() {
+                            if ui.small_button(crate::i18n::t2("Queue again", "다시 큐에 넣기")).clicked() {
                                 action = Some(Action::SubmitRetry(job.id.clone(), text.clone()));
                             }
-                            if ui.small_button("닫기").clicked() {
+                            if ui.small_button(crate::i18n::t2("Close", "닫기")).clicked() {
                                 action = Some(Action::CloseRetry);
                             }
                         });
@@ -167,8 +175,8 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label("다음 영역을 지목해 또 지시할 수 있어요.");
-                if has_finished && ui.small_button("완료 정리").clicked() {
+                ui.label(crate::i18n::t2("Point at the next area and instruct again.", "다음 영역을 지목해 또 지시할 수 있어요."));
+                if has_finished && ui.small_button(crate::i18n::t2("Clear finished", "완료 정리")).clicked() {
                     action = Some(Action::ClearFinished);
                 }
             });
