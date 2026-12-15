@@ -99,7 +99,7 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
         let excerpt: String = prompt.chars().take(40).collect();
         if prompt.chars().count() > 40 { format!("AI 지시: {excerpt}…") } else { format!("AI 지시: {excerpt}") }
     };
-    let softness = params["softness"].as_f64().unwrap_or(8.0);
+    let softness = params["softness"].as_f64().unwrap_or(0.0);
     if !(0.0..=24.0).contains(&softness) {
         return Err(bad(CMD, "Result blur must be between 0 and 24 pixels"));
     }
