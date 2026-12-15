@@ -338,6 +338,7 @@ impl PhotocraftApp {
         self.automation_input = false;
         native_menu::sync(self, &ctx);
         // 실행 로딩 화면: 첫 프레임부터 잠깐 띄우고 사라진다.
+        crate::mini_panel::show(self, ui);
         crate::splash::show(ui);
     }
 }

@@ -69,6 +69,7 @@ pub mod preset_files_ui;
 pub mod proxy;
 pub mod render_path;
 pub(crate) mod scratch_reads;
+pub mod mini_panel;
 pub mod splash;
 pub mod state;
 pub mod texel_guard;
