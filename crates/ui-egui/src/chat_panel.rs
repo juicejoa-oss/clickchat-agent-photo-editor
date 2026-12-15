@@ -43,6 +43,9 @@ struct ChatState {
     pending: usize,
     /// None = 확인 중, Some(true) = 연결됨, Some(false) = 연결 안 됨.
     connected: Option<bool>,
+    /// 채팅 패널 전용 언어 (true=한국어). 앱 UI 언어와 독립적으로 저장된다.
+    /// None이면 아직 파일에서 읽지 않은 상태.
+    lang_ko: Option<bool>,
     last_ping: Option<Instant>,
     events: Option<Receiver<Event>>,
     sender: Option<Sender<Event>>,
@@ -159,6 +162,49 @@ fn set_bridge_autostart(on: bool) {
     }
 }
 
+
+/// 채팅 패널 언어는 앱 UI 언어와 분리해 패널 안에서 고르고, 앱 데이터 폴더의
+/// `chat-language.txt`("ko"/"en")에 따로 저장한다. 저장된 값이 없으면 처음에는
+/// UI 언어를 따라간다.
+fn chat_lang_ko(st: &mut ChatState) -> bool {
+    if let Some(ko) = st.lang_ko {
+        return ko;
+    }
+    let saved = load_chat_language();
+    let ko = saved.unwrap_or_else(|| crate::i18n::current().code() == "ko");
+    st.lang_ko = Some(ko);
+    ko
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_chat_language() -> Option<bool> {
+    let text = std::fs::read_to_string(bridge_dir()?.join("chat-language.txt")).ok()?;
+    match text.trim() {
+        "ko" => Some(true),
+        "en" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_chat_language() -> Option<bool> {
+    None
+}
+
+fn set_chat_language(st: &mut ChatState, ko: bool) {
+    st.lang_ko = Some(ko);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dir) = bridge_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("chat-language.txt"), if ko { "ko" } else { "en" });
+    }
+}
+
+/// 채팅 패널 전용 문자열 선택: 패널 언어 설정만 보고 고른다 (UI 언어와 무관).
+fn ct<'a>(ko: bool, english: &'a str, korean: &'a str) -> &'a str {
+    if ko { korean } else { english }
+}
+
 /// 자동 실행이 켜져 있으면 앱 시작 후 한 번 브리지를 띄운다.
 #[cfg(not(target_arch = "wasm32"))]
 fn maybe_autostart_bridge() {
@@ -270,17 +316,17 @@ pub fn toggle_button(ui: &mut egui::Ui) {
     #[cfg(not(target_arch = "wasm32"))]
     maybe_autostart_bridge();
     let shared = state(ui.ctx());
-    let open = shared.lock().map(|st| st.open).unwrap_or(false);
+    let (open, ko) = shared.lock().map(|mut st| (st.open, chat_lang_ko(&mut st))).unwrap_or((false, true));
     if open {
         return;
     }
-    egui::Window::new(crate::i18n::t2("Open Muse chat", "뮤즈 채팅 열기"))
+    egui::Window::new(ct(ko, "Open Muse chat", "뮤즈 채팅 열기"))
         .id(egui::Id::unique("ttalgak-chat-toggle"))
         .anchor(egui::Align2::RIGHT_CENTER, egui::vec2(-8.0, 0.0))
         .title_bar(false)
         .resizable(false)
         .show(ui.ctx(), |ui| {
-            let button = egui::Button::new(egui::RichText::new(crate::i18n::t2("💬\nMuse chat", "💬\n뮤즈 채팅")).size(16.0).strong())
+            let button = egui::Button::new(egui::RichText::new(ct(ko, "💬\nMuse chat", "💬\n뮤즈 채팅")).size(16.0).strong())
                 .min_size(egui::vec2(72.0, 96.0))
                 .fill(ui.visuals().selection.bg_fill);
             if ui.add(button).clicked()
@@ -318,12 +364,13 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let mut queue_prompt: Option<String> = None;
     egui::Panel::right("ttalgak-chat-panel").resizable(true).default_size(320.0).size_range(240.0..=560.0).show(ui, |ui| {
         let Ok(mut st) = shared.lock() else { return };
+        let ko = chat_lang_ko(&mut st);
         ui.horizontal(|ui| {
-            ui.heading(crate::i18n::t2("Muse chat", "뮤즈 채팅"));
+            ui.heading(ct(ko, "Muse chat", "뮤즈 채팅"));
             let (dot, label) = match st.connected {
-                Some(true) => ("●", crate::i18n::t2("Bridge connected", "브리지 연결됨")),
-                Some(false) => ("●", crate::i18n::t2("Bridge not connected", "브리지 연결 안 됨")),
-                None => ("○", crate::i18n::t2("Checking connection", "연결 확인 중")),
+                Some(true) => ("●", ct(ko, "Bridge connected", "브리지 연결됨")),
+                Some(false) => ("●", ct(ko, "Bridge not connected", "브리지 연결 안 됨")),
+                None => ("○", ct(ko, "Checking connection", "연결 확인 중")),
             };
             let color = match st.connected {
                 Some(true) => ui.visuals().hyperlink_color,
@@ -333,27 +380,37 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             ui.label(egui::RichText::new(dot).color(color));
             ui.label(label);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(crate::i18n::t2("Close", "닫기")).clicked() {
+                if ui.button(ct(ko, "Close", "닫기")).clicked() {
                     st.open = false;
                 }
             });
+        });
+        // 패널 전용 언어 선택: 앱 UI 언어와 독립적으로 저장된다.
+        ui.horizontal(|ui| {
+            ui.label(ct(ko, "Chat language", "채팅 언어"));
+            if ui.selectable_label(ko, "한국어").clicked() && !ko {
+                set_chat_language(&mut st, true);
+            }
+            if ui.selectable_label(!ko, "English").clicked() && ko {
+                set_chat_language(&mut st, false);
+            }
         });
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut autostart = bridge_autostart();
             ui.horizontal(|ui| {
                 if st.connected == Some(true) {
-                    if ui.small_button(crate::i18n::t2("Stop bridge", "브리지 중지")).clicked() {
+                    if ui.small_button(ct(ko, "Stop bridge", "브리지 중지")).clicked() {
                         stop_bridge();
                         st.connected = Some(false);
                     }
-                } else if ui.small_button(crate::i18n::t2("Start bridge", "브리지 시작")).clicked() {
+                } else if ui.small_button(ct(ko, "Start bridge", "브리지 시작")).clicked() {
                     match start_bridge() {
                         Ok(()) => {
                             st.last_ping = None;
                             st.messages.push(Message {
                                 role: Role::System,
-                                text: crate::i18n::t2("Bridge started in the background. It will connect shortly.", "브리지를 백그라운드로 시작했어요. 잠시 후 자동으로 연결됩니다.").to_owned(),
+                                text: ct(ko, "Bridge started in the background. It will connect shortly.", "브리지를 백그라운드로 시작했어요. 잠시 후 자동으로 연결됩니다.").to_owned(),
                             });
                         }
                         Err(error) => {
@@ -361,29 +418,29 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
-                if ui.checkbox(&mut autostart, crate::i18n::t2("Auto-start", "자동 실행")).changed() {
+                if ui.checkbox(&mut autostart, ct(ko, "Auto-start", "자동 실행")).changed() {
                     set_bridge_autostart(autostart);
                 }
             });
         }
         if st.connected == Some(false) {
-            ui.label(egui::RichText::new(crate::i18n::t2("The bridge is off.", "브리지가 꺼져 있어요.")).color(ui.visuals().error_fg_color).strong());
-            ui.label(crate::i18n::t2("Press Start bridge above to run it in the background, no window.", "위의 브리지 시작 버튼을 누르면 창 없이 백그라운드로 실행돼요."));
-            ui.label(crate::i18n::t2("If ComfyUI is running it holds the same port; quit it first.", "ComfyUI가 켜져 있으면 같은 포트를 차지하니 먼저 종료해주세요."));
-            ui.label(crate::i18n::t2("This panel connects automatically once the bridge is up.", "브리지가 켜지면 이 패널이 자동으로 연결됩니다."));
+            ui.label(egui::RichText::new(ct(ko, "The bridge is off.", "브리지가 꺼져 있어요.")).color(ui.visuals().error_fg_color).strong());
+            ui.label(ct(ko, "Press Start bridge above to run it in the background, no window.", "위의 브리지 시작 버튼을 누르면 창 없이 백그라운드로 실행돼요."));
+            ui.label(ct(ko, "If ComfyUI is running it holds the same port; quit it first.", "ComfyUI가 켜져 있으면 같은 포트를 차지하니 먼저 종료해주세요."));
+            ui.label(ct(ko, "This panel connects automatically once the bridge is up.", "브리지가 켜지면 이 패널이 자동으로 연결됩니다."));
         }
         ui.separator();
         let input_height = 76.0;
         let messages_height = (ui.available_height() - input_height).max(80.0);
         egui::ScrollArea::vertical().max_height(messages_height).stick_to_bottom(true).show(ui, |ui| {
             if st.messages.is_empty() {
-                ui.label(crate::i18n::t2("Ask anything about the photo, or give an instruction. A selection is sent along.", "사진에 대해 무엇이든 물어보거나 지시해보세요. 선택한 영역이 있으면 함께 전달돼요."));
+                ui.label(ct(ko, "Ask anything about the photo, or give an instruction. A selection is sent along.", "사진에 대해 무엇이든 물어보거나 지시해보세요. 선택한 영역이 있으면 함께 전달돼요."));
             }
             for message in &st.messages {
                 let (who, fill) = match message.role {
-                    Role::User => (crate::i18n::t2("Me", "나"), ui.visuals().selection.bg_fill),
-                    Role::Muse => (crate::i18n::t2("Muse", "뮤즈"), ui.visuals().faint_bg_color),
-                    Role::System => (crate::i18n::t2("Note", "안내"), ui.visuals().warn_fg_color.gamma_multiply(0.25)),
+                    Role::User => (ct(ko, "Me", "나"), ui.visuals().selection.bg_fill),
+                    Role::Muse => (ct(ko, "Muse", "뮤즈"), ui.visuals().faint_bg_color),
+                    Role::System => (ct(ko, "Note", "안내"), ui.visuals().warn_fg_color.gamma_multiply(0.25)),
                 };
                 ui.label(egui::RichText::new(who).strong().small());
                 egui::Frame::new().fill(fill).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
@@ -394,7 +451,7 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             if st.pending > 0 {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(format!("{} ({})", crate::i18n::t2("Muse is replying…", "뮤즈가 답변 중이에요…"), st.pending));
+                    ui.label(format!("{} ({})", ct(ko, "Muse is replying…", "뮤즈가 답변 중이에요…"), st.pending));
                 });
             }
         });
@@ -403,7 +460,7 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         let mut queue = false;
         ui.horizontal(|ui| {
             let edit = egui::TextEdit::multiline(&mut st.input)
-                .hint_text(crate::i18n::t2("Type a message (Enter to send, Shift+Enter for a new line)", "메시지를 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)"))
+                .hint_text(ct(ko, "Type a message (Enter to send, Shift+Enter for a new line)", "메시지를 입력하세요 (Enter 전송, Shift+Enter 줄바꿈)"))
                 .desired_rows(2)
                 .desired_width(ui.available_width() - 64.0);
             let response = ui.add(edit);
@@ -411,13 +468,13 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             if response.has_focus() && enter {
                 send = true;
             }
-            if ui.button(crate::i18n::t2("Send", "전송")).clicked() {
+            if ui.button(ct(ko, "Send", "전송")).clicked() {
                 send = true;
             }
         });
         // 채팅 지시를 바로 AI 작업 큐에 넣는다. 선택 영역이 있으면 그 영역,
         // 없으면 전체 문서를 대상으로 한다.
-        if ui.button(if has_selection { crate::i18n::t2("Queue as AI job (selection)", "AI 작업으로 넣기 (선택 영역)") } else { crate::i18n::t2("Queue as AI job (whole photo)", "AI 작업으로 넣기 (전체 사진)") }).clicked() {
+        if ui.button(if has_selection { ct(ko, "Queue as AI job (selection)", "AI 작업으로 넣기 (선택 영역)") } else { ct(ko, "Queue as AI job (whole photo)", "AI 작업으로 넣기 (전체 사진)") }).clicked() {
             queue = true;
         }
         if send {
@@ -438,7 +495,7 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 st.messages.push(Message { role: Role::User, text: message.clone() });
                 st.messages.push(Message {
                     role: Role::System,
-                    text: crate::i18n::t2("Queued as an AI job. The result lands as a new layer.", "AI 작업 큐에 넣었어요. 완료되면 새 레이어로 얹힙니다.").to_owned(),
+                    text: ct(ko, "Queued as an AI job. The result lands as a new layer.", "AI 작업 큐에 넣었어요. 완료되면 새 레이어로 얹힙니다.").to_owned(),
                 });
                 queue_prompt = Some(message);
             }
