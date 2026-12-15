@@ -5,10 +5,13 @@
 //! (`POST /muse/chat`)에 들어가고, 답변은 폴링으로 받아 패널에 표시한다.
 //! 브리지가 꺼져 있으면 연결 안 됨 상태를 보여준다.
 //!
-//! 프로토콜 (~/workspace/muse-bridge/bridge.py):
-//!   GET  /muse/ping        연결 확인
+//! 프로토콜 (assets/bridge/bridge.py):
+//!   GET  /muse/ping        연결 확인 (연결된 에이전트 정보 포함)
 //!   POST /muse/chat        {"message", "context"} -> {"id", "state"}
 //!   GET  /muse/chat/<id>   {"state": pending|done, "reply"}
+//!   GET  /muse/agent       연결된 에이전트 조회
+//!   POST /muse/agent/register    에이전트 등록 (새 에이전트 등록 = 교체)
+//!   POST /muse/agent/disconnect  연결 끊기
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -28,8 +31,17 @@ struct Message {
     text: String,
 }
 
+/// 브리지에 등록된 에이전트 (큐를 처리하는 쪽).
+#[derive(Clone)]
+struct AgentInfo {
+    name: String,
+    /// 마지막 활동 시각 (unix 초). 오래됐으면 응답 없음으로 표시한다.
+    last_seen: f64,
+}
+
 enum Event {
-    Ping(bool),
+    Ping(bool, Option<AgentInfo>),
+    AgentDisconnected,
     Reply(String),
     Failed(String),
 }
@@ -43,6 +55,8 @@ struct ChatState {
     pending: usize,
     /// None = 확인 중, Some(true) = 연결됨, Some(false) = 연결 안 됨.
     connected: Option<bool>,
+    /// 브리지에 등록된 에이전트. None이면 연결된 에이전트가 없다.
+    agent: Option<AgentInfo>,
     /// 채팅 패널 전용 언어 (true=한국어). 앱 UI 언어와 독립적으로 저장된다.
     /// None이면 아직 파일에서 읽지 않은 상태.
     lang_ko: Option<bool>,
@@ -224,10 +238,34 @@ fn read_json(mut response: ureq::http::Response<ureq::Body>) -> Result<serde_jso
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
+fn parse_agent(value: &serde_json::Value) -> Option<AgentInfo> {
+    let agent = value.get("agent")?;
+    let name = agent.get("name")?.as_str()?.trim().to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    Some(AgentInfo { name, last_seen: agent.get("last_seen").and_then(|v| v.as_f64()).unwrap_or(0.0) })
+}
+
 fn ping(sender: Sender<Event>) {
     std::thread::spawn(move || {
-        let ok = agent(Duration::from_secs(3)).get(format!("{}/muse/ping", server())).call().is_ok_and(|r| r.status().is_success());
-        let _ = sender.send(Event::Ping(ok));
+        let result = agent(Duration::from_secs(3))
+            .get(format!("{}/muse/ping", server()))
+            .call()
+            .map_err(|e| e.to_string())
+            .and_then(read_json);
+        let _ = sender.send(match result {
+            Ok(value) => Event::Ping(true, parse_agent(&value)),
+            Err(_) => Event::Ping(false, None),
+        });
+    });
+}
+
+/// 연결된 에이전트를 끊는다. 새 에이전트가 등록하면 그쪽으로 교체된다.
+fn disconnect_agent(sender: Sender<Event>) {
+    std::thread::spawn(move || {
+        let _ = agent(Duration::from_secs(5)).post(format!("{}/muse/agent/disconnect", server())).send("");
+        let _ = sender.send(Event::AgentDisconnected);
     });
 }
 
@@ -297,7 +335,16 @@ fn drain_events(st: &mut ChatState) {
     }
     for event in drained {
         match event {
-            Event::Ping(ok) => st.connected = Some(ok),
+            Event::Ping(ok, agent) => {
+                st.connected = Some(ok);
+                if ok {
+                    st.agent = agent;
+                }
+            }
+            Event::AgentDisconnected => {
+                st.agent = None;
+                st.last_ping = None;
+            }
             Event::Reply(reply) => {
                 st.pending = st.pending.saturating_sub(1);
                 st.connected = Some(true);
@@ -420,6 +467,33 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 }
                 if ui.checkbox(&mut autostart, ct(ko, "Auto-start", "자동 실행")).changed() {
                     set_bridge_autostart(autostart);
+                }
+            });
+        }
+        // 연결된 에이전트 표시와 연결 끊기. 다른 에이전트로 바꾸려면 새
+        // 에이전트가 브리지에 등록하면 자동으로 교체된다.
+        if st.connected == Some(true) {
+            ui.horizontal(|ui| {
+                match st.agent.clone() {
+                    Some(agent) => {
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                        let stale = agent.last_seen > 0.0 && now - agent.last_seen > 600.0;
+                        ui.label(egui::RichText::new("●").color(if stale { ui.visuals().warn_fg_color } else { ui.visuals().hyperlink_color }));
+                        ui.label(format!("{}: {}{}", ct(ko, "Agent", "연결된 에이전트"), agent.name, if stale { ct(ko, " (no recent activity)", " (최근 활동 없음)") } else { "" }));
+                        if ui.small_button(ct(ko, "Disconnect", "연결 끊기")).clicked()
+                            && let Some(sender) = st.sender.clone()
+                        {
+                            disconnect_agent(sender);
+                            st.messages.push(Message {
+                                role: Role::System,
+                                text: ct(ko, "Agent disconnected. When another agent registers with the bridge it takes over automatically.", "에이전트 연결을 끊었어요. 다른 에이전트가 브리지에 등록하면 자동으로 그쪽으로 바뀝니다.").to_owned(),
+                            });
+                        }
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("○").color(ui.visuals().weak_text_color()));
+                        ui.label(ct(ko, "No agent connected yet. It appears here once an agent registers with the bridge.", "아직 연결된 에이전트가 없어요. 에이전트가 브리지에 등록하면 여기에 표시됩니다."));
+                    }
                 }
             });
         }

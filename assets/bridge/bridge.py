@@ -40,6 +40,19 @@ Chat panel (ClickChat Agent Photo Editor 오른쪽 네이티브 패널) protocol
   POST /muse/chat/<id>/reply  {"reply": str} or plain text body
 Chat requests live in chat/<id>/request.json; the reply lands in
 chat/<id>/reply.txt. With backend=echo the bridge answers immediately.
+
+Connected agent (which agent is serving the queue; shown in the panel):
+  POST /muse/agent/register    {"name": str, "kind": str?} -> {"ok", "agent"}
+                               Registering replaces any previous agent,
+                               which is how the user switches agents.
+  GET  /muse/agent             -> {"agent": {...}|null}
+  POST /muse/agent/disconnect  -> {"ok": true, "disconnected": name|null}
+Claiming a job/chat also registers the agent: send {"agent": "name"} in
+the claim body or an X-Agent-Name header. After a disconnect, claims from
+that same name are refused (403) so the old agent stops; an explicit
+register (or a claim under a different name) connects again / switches.
+The current agent is persisted in agent.json next to this script and is
+also included in the /muse/ping response.
 """
 import hmac
 import ipaddress
@@ -66,6 +79,94 @@ TOKEN = os.environ.get("MUSE_BRIDGE_TOKEN", "")
 
 jobs = {}          # id -> {"state": pending|running|done|error, "result": Path, "error": str}
 lock = threading.Lock()
+
+AGENT_FILE = ROOT / "agent.json"
+# {"agent": {"name", "kind", "registered_at", "last_seen"} | None,
+#  "disconnected": name | None}  -- last disconnected name; its claims are
+# refused until it (or another agent) registers again.
+_agent_state = None
+
+
+def _agent_load():
+    global _agent_state
+    if _agent_state is None:
+        try:
+            _agent_state = json.loads(AGENT_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _agent_state = {}
+        _agent_state.setdefault("agent", None)
+        _agent_state.setdefault("disconnected", None)
+    return _agent_state
+
+
+def _agent_save():
+    try:
+        AGENT_FILE.write_text(json.dumps(_agent_state, ensure_ascii=False),
+                              encoding="utf-8")
+    except OSError:
+        pass
+
+
+def agent_current():
+    with lock:
+        agent = _agent_load()["agent"]
+        return dict(agent) if agent else None
+
+
+def agent_register(name, kind=""):
+    """Connect `name` as the serving agent, replacing any previous one."""
+    name = str(name or "").strip()[:80]
+    if not name:
+        return None
+    with lock:
+        state = _agent_load()
+        previous = state["agent"]["name"] if state["agent"] else None
+        now = time.time()
+        state["agent"] = {"name": name, "kind": str(kind or "").strip()[:40],
+                          "registered_at": now, "last_seen": now}
+        state["disconnected"] = None
+        _agent_save()
+        return {"agent": dict(state["agent"]), "replaced": previous
+                if previous and previous != name else None}
+
+
+def agent_disconnect():
+    with lock:
+        state = _agent_load()
+        name = state["agent"]["name"] if state["agent"] else None
+        if name:
+            state["disconnected"] = name
+        state["agent"] = None
+        _agent_save()
+        return name
+
+
+def agent_touch(name):
+    """Record activity from an agent claim/poll.
+
+    Returns False when this name was disconnected by the user and has not
+    registered again, so the caller can refuse the claim. A claim under a
+    new name registers (switches to) that agent; an unnamed claim keeps
+    the current agent and only refreshes last_seen.
+    """
+    name = str(name or "").strip()[:80]
+    with lock:
+        state = _agent_load()
+        current = state["agent"]
+        if name and current is None and state["disconnected"] == name:
+            return False
+        if name and (current is None or current["name"] != name):
+            now = time.time()
+            state["agent"] = {"name": name, "kind": "",
+                              "registered_at": now, "last_seen": now}
+            state["disconnected"] = None
+        elif current is not None:
+            current["last_seen"] = time.time()
+        else:
+            return True  # unnamed claim, nobody registered yet
+        _agent_save()
+        return True
+
 
 # Access control (v0.1, kept when chat endpoints were added in v0.2).
 # The bridge binds 0.0.0.0 so Muse can reach it over Tailscale, but that
@@ -273,6 +374,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def agent_name(self, body=b""):
+        name = self.headers.get("X-Agent-Name", "").strip()
+        if name:
+            return name
+        try:
+            payload = json.loads(body or b"{}")
+        except ValueError:
+            return ""
+        if isinstance(payload, dict):
+            return str(payload.get("agent") or payload.get("name") or "")
+        return ""
+
     def authorize(self, path):
         if allowed(self.client_address[0], path,
                    self.headers.get("X-Muse-Token", "")):
@@ -322,7 +435,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             return self.send_json({"error": "not found"}, 404)
         if path == "/muse/ping":
-            return self.send_json({"ok": True, "service": "muse-bridge", "chat": True})
+            return self.send_json({"ok": True, "service": "muse-bridge",
+                                   "chat": True, "agent": agent_current()})
+        if path == "/muse/agent":
+            return self.send_json({"agent": agent_current()})
         if path == "/muse/chat":
             pending = []
             for d in sorted(CHAT.iterdir()) if CHAT.exists() else []:
@@ -388,6 +504,23 @@ class Handler(BaseHTTPRequestHandler):
                 if job_id in jobs:
                     jobs[job_id] = {"state": "cancelled"}
             return self.send_json({"cancelled": True})
+        if url.path == "/muse/agent/register":
+            try:
+                payload = json.loads(body or b"{}")
+            except json.JSONDecodeError:
+                return self.send_json({"error": "bad json"}, 400)
+            result = agent_register(payload.get("name") or payload.get("agent"),
+                                    payload.get("kind", ""))
+            if result is None:
+                return self.send_json({"error": "name required"}, 400)
+            print(f"[bridge] agent registered: {result['agent']['name']!r}"
+                  f" replaced={result['replaced']!r}", flush=True)
+            return self.send_json({"ok": True, **result})
+        if url.path == "/muse/agent/disconnect":
+            name = agent_disconnect()
+            print(f"[bridge] agent disconnected: {name!r}", flush=True)
+            return self.send_json({"ok": True, "disconnected": name,
+                                   "agent": None})
         if url.path == "/muse/chat":
             try:
                 payload = json.loads(body or b"{}")
@@ -417,7 +550,13 @@ class Handler(BaseHTTPRequestHandler):
             if not (chat_dir / "request.json").exists():
                 return self.send_json({"error": "not found"}, 404)
             if m.group(2) == "claim":
-                (chat_dir / "claimed.json").write_text(json.dumps({"at": time.time()}))
+                name = self.agent_name(body)
+                if not agent_touch(name):
+                    return self.send_json(
+                        {"error": "agent disconnected by user; "
+                                  "register again to reconnect"}, 403)
+                (chat_dir / "claimed.json").write_text(json.dumps(
+                    {"at": time.time(), "agent": name or None}))
             else:
                 text = body.decode("utf-8", "replace")
                 try:
@@ -433,7 +572,13 @@ class Handler(BaseHTTPRequestHandler):
             job_dir = JOBS / m.group(1)
             job_dir.mkdir(parents=True, exist_ok=True)
             if m.group(2) == "claim":
-                (job_dir / "claimed.json").write_text(json.dumps({"at": time.time()}))
+                name = self.agent_name(body)
+                if not agent_touch(name):
+                    return self.send_json(
+                        {"error": "agent disconnected by user; "
+                                  "register again to reconnect"}, 403)
+                (job_dir / "claimed.json").write_text(json.dumps(
+                    {"at": time.time(), "agent": name or None}))
             else:
                 (job_dir / "result.png").write_bytes(body)
             return self.send_json({"ok": True})
