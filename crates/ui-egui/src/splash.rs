@@ -50,13 +50,38 @@ pub fn show(ui: &mut egui::Ui) {
         .fixed_pos(screen.min)
         .interactable(false)
         .show(&ctx, |ui| {
-            let bg = egui::Color32::from_rgb(24, 24, 28).gamma_multiply(alpha);
+            // 아이콘과 같은 코랄 배경 (clickchat-photo 아이콘 기준).
+            let bg = egui::Color32::from_rgb(255, 107, 86).gamma_multiply(alpha);
             ui.painter().rect_filled(screen, 0.0, bg);
             ui.allocate_rect(screen, egui::Sense::hover());
             let center = screen.center();
-            let coral = egui::Color32::from_rgb(255, 107, 91).gamma_multiply(alpha);
+            let coral = egui::Color32::from_rgb(27, 34, 54).gamma_multiply(alpha);
             let white = egui::Color32::WHITE.gamma_multiply(alpha);
-            let dim = egui::Color32::from_gray(170).gamma_multiply(alpha);
+            let dim = egui::Color32::from_rgb(255, 225, 218).gamma_multiply(alpha);
+            // 아이콘의 점선 선택 영역 테두리.
+            {
+                let border = egui::Rect::from_center_size(center, egui::vec2(460.0, 380.0));
+                let stroke = egui::Stroke::new(2.5, white);
+                let dash = 14.0;
+                let gap = 10.0;
+                let mut x = border.left();
+                while x < border.right() {
+                    let x2 = (x + dash).min(border.right());
+                    ui.painter().line_segment([egui::pos2(x, border.top()), egui::pos2(x2, border.top())], stroke);
+                    ui.painter().line_segment([egui::pos2(x, border.bottom()), egui::pos2(x2, border.bottom())], stroke);
+                    x += dash + gap;
+                }
+                let mut y = border.top();
+                while y < border.bottom() {
+                    let y2 = (y + dash).min(border.bottom());
+                    ui.painter().line_segment([egui::pos2(border.left(), y), egui::pos2(border.left(), y2)], stroke);
+                    ui.painter().line_segment([egui::pos2(border.right(), y), egui::pos2(border.right(), y2)], stroke);
+                    y += dash + gap;
+                }
+                for corner in [border.left_top(), border.right_top(), border.left_bottom(), border.right_bottom()] {
+                    ui.painter().rect_filled(egui::Rect::from_center_size(corner, egui::vec2(12.0, 12.0)), 0.0, white);
+                }
+            }
             if let Some(icon) = icon_texture(&ctx) {
                 let size = egui::vec2(128.0, 128.0);
                 let rect = egui::Rect::from_center_size(center + egui::vec2(0.0, -90.0), size);
