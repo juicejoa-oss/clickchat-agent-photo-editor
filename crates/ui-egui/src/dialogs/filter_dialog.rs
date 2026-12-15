@@ -591,16 +591,16 @@ fn ai_fill_rows(app: &PhotocraftApp, params: &mut Vec<Param>) {
     for param in params.iter_mut() {
         match param.key.as_str() {
             "quality" => {
-                *param = Param::new("quality", Label::from("품질"), ParamKind::choice(
-                    vec![("fast".into(), Label::from("빠르게")), ("detail".into(), Label::from("자세히"))],
+                *param = Param::new("quality", Label::from(crate::i18n::t2("Quality", "품질")), ParamKind::choice(
+                    vec![("fast".into(), Label::from(crate::i18n::t2("Fast", "빠르게"))), ("detail".into(), Label::from(crate::i18n::t2("Detailed", "자세히")))],
                     Some("detail".into()),
                 ));
             }
             "prompt" => {
-                *param = Param::new("prompt", Label::from("지시"), ParamKind::text("")).not_remembered();
+                *param = Param::new("prompt", Label::from(crate::i18n::t2("Instruction", "지시")), ParamKind::text("")).not_remembered();
             }
             "softness" => {
-                param.label = Label::from("경계 부드럽게");
+                param.label = Label::from(crate::i18n::t2("Feather edge", "경계 부드럽게"));
             }
             _ => {}
         }
@@ -611,7 +611,7 @@ fn ai_fill_rows(app: &PhotocraftApp, params: &mut Vec<Param>) {
     let references = saved.ai_fill_recent_references.clone();
     params.push(Param::custom("recentPrompts", Label::Empty, move |ui, fields, _| {
         ui.add_enabled_ui(!prompts.is_empty(), |ui| {
-            ui.menu_button("최근 지시", |ui| {
+            ui.menu_button(crate::i18n::t2("Recent instructions", "최근 지시"), |ui| {
                 for prompt in &prompts {
                     let title: String = prompt.chars().take(60).collect();
                     if ui.button(title).on_hover_text(prompt).clicked() {
@@ -622,13 +622,13 @@ fn ai_fill_rows(app: &PhotocraftApp, params: &mut Vec<Param>) {
             })
         }).response
     }).not_remembered());
-    params.push(Param::new("referencePath", Label::from("레퍼런스 이미지"), ParamKind::text(""))
+    params.push(Param::new("referencePath", Label::from(crate::i18n::t2("Reference image", "레퍼런스 이미지")), ParamKind::text(""))
         .browse(PathKind::open_file(&["png", "jpg", "jpeg", "webp"]))
         .not_remembered());
     let cache = std::sync::Mutex::new((String::new(), Ok(None::<egui::TextureHandle>)));
     params.push(Param::custom("referencePreview", Label::Empty, move |ui, fields, _| {
         if !references.is_empty() {
-            ui.menu_button("최근 레퍼런스", |ui| {
+            ui.menu_button(crate::i18n::t2("Recent references", "최근 레퍼런스"), |ui| {
                 for path in &references {
                     let name = std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
                     if ui.button(name).on_hover_text(path).clicked() {
@@ -639,7 +639,7 @@ fn ai_fill_rows(app: &PhotocraftApp, params: &mut Vec<Param>) {
             });
         }
         let path = fields.text("referencePath").unwrap_or_default();
-        let Ok(mut cache) = cache.lock() else { return ui.label("레퍼런스 미리보기를 쓸 수 없어요"); };
+        let Ok(mut cache) = cache.lock() else { return ui.label(crate::i18n::t2("Reference preview unavailable", "레퍼런스 미리보기를 쓸 수 없어요")); };
         if cache.0 != path {
             cache.0 = path.to_owned();
             cache.1 = if path.is_empty() { Ok(None) } else {
@@ -653,20 +653,20 @@ fn ai_fill_rows(app: &PhotocraftApp, params: &mut Vec<Param>) {
             Ok(Some(texture)) => ui.horizontal(|ui| {
                 let size = texture.size_vec2();
                 ui.image((texture.id(), size * (72.0 / size.x.max(size.y)).min(1.0)));
-                if ui.button("@image1 넣기").clicked() {
+                if ui.button(crate::i18n::t2("Insert @image1", "@image1 넣기")).clicked() {
                     let prompt = fields.text("prompt").unwrap_or_default().trim_end();
                     fields.set("prompt", if prompt.is_empty() { "@image1".to_owned() } else { format!("{prompt} @image1") });
                 }
-                if ui.button("지우기").clicked() {
+                if ui.button(crate::i18n::t2("Clear", "지우기")).clicked() {
                     fields.set("referencePath", String::new());
                 }
             }).response,
-            Ok(None) => ui.label("이미지를 이 창에 끌어다 놓거나 찾아보기로 고르세요. 지시에 @image1로 가리킬 수 있어요."),
+            Ok(None) => ui.label(crate::i18n::t2("Drop an image on this dialog or browse for one. Refer to it as @image1 in the instruction.", "이미지를 이 창에 끌어다 놓거나 찾아보기로 고르세요. 지시에 @image1로 가리킬 수 있어요.")),
             Err(error) => ui.label(error),
         }
     }).not_remembered());
     params.push(Param::custom("queueNote", Label::Empty, move |ui, _, _| {
-        ui.label("확인하면 작업이 큐에 들어가요. 끝나길 기다리지 않고 다음 영역을 지목해 또 지시할 수 있어요.")
+        ui.label(crate::i18n::t2("OK queues the job. You can point at the next area and instruct again without waiting.", "확인하면 작업이 큐에 들어가요. 끝나길 기다리지 않고 다음 영역을 지목해 또 지시할 수 있어요."))
     }).not_remembered());
 }
 
@@ -678,9 +678,9 @@ fn reference_image(path: &str, gate: Option<crate::services::AutomationAuthorize
     }
     let mut bytes = Vec::new();
     std::fs::File::open(path).and_then(|file| file.take(24 * 1024 * 1024 + 1).read_to_end(&mut bytes))
-        .map_err(|error| format!("레퍼런스 이미지를 열 수 없어요: {error}"))?;
+        .map_err(|error| format!("{}: {error}", crate::i18n::t2("Could not open the reference image", "레퍼런스 이미지를 열 수 없어요")))?;
     if bytes.len() > 24 * 1024 * 1024 {
-        return Err("레퍼런스 이미지가 24MB를 넘어요.".into());
+        return Err(crate::i18n::t2("The reference image is larger than 24 MB.", "레퍼런스 이미지가 24MB를 넘어요.").into());
     }
     let options = photocraft_codecs::DecodeOptions {
         limits: photocraft_codecs::Limits { max_width: 4096, max_height: 4096, max_pixels: 4096 * 4096, max_alloc: 4096 * 4096 * 8, ..Default::default() },
@@ -1212,7 +1212,7 @@ fn open_as(app: &mut PhotocraftApp, command: &str, preview: bool) -> Result<Dial
     let title = if command == SCALE_EFFECTS {
         Label::from(tl!("Scale Layer Effects"))
     } else if command == "edit.aiFill" {
-        Label::from("AI 지시")
+        Label::from(crate::i18n::t2("AI instruction", "AI 지시"))
     } else if command == "edit.definePattern" {
         Label::from(tl!("Pattern Name"))
     } else {
@@ -1876,7 +1876,7 @@ pub(super) fn finish(
                 remember(&mut prefs.general.ai_fill_recent_references, result.fields.text("referencePath").unwrap_or_default(), 4);
             }
         });
-        app.ui.status = "AI 지시를 큐에 넣었어요. 다음 영역을 지목해 또 지시할 수 있어요.".into();
+        app.ui.status = crate::i18n::t2("AI job queued.", "AI 작업을 큐에 넣었어요.").into();
         app.ui.status_error = false;
     }
     if outcome.is_ok()

@@ -50,6 +50,40 @@ fn state_label(state: &str) -> &str {
     }
 }
 
+/// 캔버스 태스크바 둘째 줄: AI 작업 수행 정도(대기·실행·완료·실패 개수와
+/// 실행 중 작업의 진행률)를 작게 보여준다. 호출 쪽이 줄바꿈(`ui.end_row()`)
+/// 뒤에 부르며, AI 작업이 없으면 줄 자체를 만들지 않는다.
+pub(crate) fn has_ai_jobs(app: &PhotocraftApp) -> bool {
+    app.session.jobs_with_recent().iter().any(|job| job.command == "edit.aiFill")
+}
+
+pub(crate) fn task_bar_progress(app: &PhotocraftApp, ui: &mut egui::Ui) {
+    let jobs: Vec<_> = app.session.jobs_with_recent().into_iter().filter(|job| job.command == "edit.aiFill").collect();
+    if jobs.is_empty() {
+        return;
+    }
+    let waiting = jobs.iter().filter(|job| job.state == "running" && job.progress <= 0.2).count();
+    let running = jobs.iter().filter(|job| job.state == "running" && job.progress > 0.2).count();
+    let done = jobs.iter().filter(|job| job.state == "done").count();
+    let failed = jobs.iter().filter(|job| job.state == "failed").count();
+    let summary = if crate::i18n::current().code() == "ko" {
+        format!(
+            "AI 작업  대기 {waiting} · 실행 {running} · 완료 {done}{}",
+            if failed > 0 { format!(" · 실패 {failed}") } else { String::new() }
+        )
+    } else {
+        format!(
+            "AI jobs  queued {waiting} · running {running} · done {done}{}",
+            if failed > 0 { format!(" · failed {failed}") } else { String::new() }
+        )
+    };
+    ui.label(egui::RichText::new(summary).small());
+    if let Some(job) = jobs.iter().filter(|job| job.state == "running").max_by(|a, b| a.progress.total_cmp(&b.progress)) {
+        let fraction = job.progress.clamp(0.0, 1.0);
+        ui.add(egui::ProgressBar::new(fraction).desired_width(140.0).text(format!("{:.0}%", (fraction * 100.0).floor())));
+    }
+}
+
 /// AI 지시 작업만 골라 큐 창을 그린다.
 pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let jobs: Vec<_> = app.session.jobs_with_recent().into_iter().filter(|job| job.command == "edit.aiFill").collect();
@@ -223,7 +257,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         Action::SubmitRetry(id, prompt) => {
             let prompt = prompt.trim().to_owned();
             if prompt.is_empty() {
-                app.ui.status = "지시를 입력해 주세요.".into();
+                app.ui.status = crate::i18n::t2("Enter an instruction.", "지시를 입력해 주세요.").into();
                 app.ui.status_error = true;
                 return;
             }
@@ -243,7 +277,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
             match crate::jobs_ui::run(app, "edit.aiFill", params) {
                 Ok(_) => {
-                    app.ui.status = "AI 지시를 큐에 다시 넣었어요.".into();
+                    app.ui.status = crate::i18n::t2("AI job queued again.", "AI 작업을 큐에 다시 넣었어요.").into();
                     app.ui.status_error = false;
                     if let Ok(mut guard) = state.lock() {
                         guard.retry = None;

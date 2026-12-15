@@ -187,7 +187,7 @@ fn contents(app: &mut PhotocraftApp, ui: &mut egui::Ui, cx: &mut TaskBarCx<'_>, 
         #[cfg(not(target_arch = "wasm32"))]
         {
             let has_selection = st.doc.selection.as_ref().is_some_and(|mask| !mask.content_bounds().intersect(&st.doc.bounds()).is_empty());
-            if Button::new("AI 지시").icon(IconSpec::svg(IconId::new("wand_sparkles"))).enabled(has_selection).show(ui).clicked() {
+            if Button::new(crate::i18n::t2("AI instruction", "AI 지시")).icon(IconSpec::svg(IconId::new("wand_sparkles"))).enabled(has_selection).show(ui).clicked() {
                 set_active(app);
                 if let Err(e) = crate::menus::invoke(app, ctx, "edit.aiFill", json!({})) {
                     crate::notices::error(app, e);
@@ -235,6 +235,13 @@ fn contents(app: &mut PhotocraftApp, ui: &mut egui::Ui, cx: &mut TaskBarCx<'_>, 
 
     // 5. The ••• menu
     cx.more_menu(ui);
+
+    // 6. AI 작업 수행 정도: 버튼 줄 아래에 줄바꿈해서 작게 보여준다.
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::ai_queue_ui::has_ai_jobs(app) {
+        ui.end_row();
+        crate::ai_queue_ui::task_bar_progress(app, ui);
+    }
 }
 
 #[cfg(test)]

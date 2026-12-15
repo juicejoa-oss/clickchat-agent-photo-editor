@@ -1028,8 +1028,15 @@ pub(crate) fn status_job(app: &PhotocraftApp) -> Option<(JobId, crate::panels::s
     if j.command == "file.automate.batch" {
         return None;
     }
+    // AI 지시 작업의 진행은 캔버스 태스크바 둘째 줄이 보여준다. 상태바에는
+    // 섞지 않고, 다른 작업이 있으면 그쪽을 보여준다.
+    let j = if j.command == "edit.aiFill" {
+        app.session.jobs().into_iter().find(|job| job.command != "edit.aiFill" && job.command != "file.automate.batch")?
+    } else {
+        j
+    };
     let saving = app.jobs.saves.iter().any(|s| s.job == j.id);
-    let more = app.session.jobs().len().saturating_sub(1);
+    let more = app.session.jobs().iter().filter(|job| job.command != "edit.aiFill").count().saturating_sub(1);
     // A save's percentage is the component's own.
     let name = if saving { tl!("Saving").to_owned() } else { tl!(&j.label).to_owned() };
     let label = if more > 0 { format!("{name} (+{more})") } else { name };
