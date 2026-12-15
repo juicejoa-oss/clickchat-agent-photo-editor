@@ -4,9 +4,10 @@ name: Windows build
 # 원본 PhotoCraft 워크플로는 .github/upstream-workflows/ 에 보관만 하고 실행하지 않는다.
 # (스케줄·서명·Sonar 등 원본 조직 전제라 공개 저장소에서 그대로 돌리면 실패/낭비가 된다.)
 #
-# 릴리스할 때: 아래 CLICKCHAT_VERSION 을 올린다. exe 파일명
+# 릴리스할 때: 저장소 루트의 CLICKCHAT_VERSION 파일 하나만 올린다. exe 파일명
 # (ClickChatAgentPhotoEditor-v<버전>.exe), 아티팩트 이름, 앱 About 창의
-# 버전 표시(build_info::CLICKCHAT_VERSION)가 모두 이 값을 따른다.
+# 버전 표시(build_info::CLICKCHAT_VERSION)가 모두 이 파일 값을 따른다.
+# (v0.1.9-dev에서 워크플로 값을 안 올려 About만 0.1.8-dev로 나온 사고 방지)
 
 on:
   push:
@@ -20,9 +21,6 @@ concurrency:
   group: windows-build-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CLICKCHAT_VERSION: 0.1.8-dev
-
 jobs:
   build:
     runs-on: windows-latest
@@ -31,6 +29,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Read ClickChat version (single source of truth)
+        run: |
+          $v = (Get-Content CLICKCHAT_VERSION -Raw).Trim()
+          if ($v -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$') { throw "Bad CLICKCHAT_VERSION: $v" }
+          "CLICKCHAT_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "ClickChat version: $v"
 
       # rust-toolchain.toml 의 채널을 rustup 이 그대로 설치한다.
       - name: Show toolchain
