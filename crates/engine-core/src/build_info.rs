@@ -20,6 +20,25 @@ pub const VERSION: &str = match option_env!("PHOTOCRAFT_OVERRIDE_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+/// The ClickChat fork's own release version (such as `0.1.8-dev`), injected by the
+/// release workflow through `CLICKCHAT_VERSION`. It is separate from [`VERSION`], which
+/// stays the upstream PhotoCraft version: the updater and file-format writer key off
+/// `VERSION`, so the fork version is display-only (About dialog).
+pub const CLICKCHAT_VERSION: Option<&str> = option_env!("CLICKCHAT_VERSION");
+
+/// The version line for the About dialog: `ClickChat 0.1.8-dev (PhotoCraft 0.24.6
+/// (abc123, 2026-12-15))` for a fork release build, else just [`long_version`].
+pub fn about_version() -> String {
+    format_about(CLICKCHAT_VERSION, &long_version())
+}
+
+fn format_about(clickchat: Option<&str>, base: &str) -> String {
+    match clickchat.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => format!("ClickChat {v} (PhotoCraft {base})"),
+        None => base.to_string(),
+    }
+}
+
 /// The releases page the About and memory-error texts link to.
 pub const RELEASES: &str = "https://github.com/storytold/photocraft/releases";
 
@@ -99,6 +118,14 @@ mod tests {
         assert_eq!(format_dev("0.8.2", None, None), "0.8.2 (dev build)");
         assert_eq!(format_dev("0.8.2", None, Some("2026-10-01")), "0.8.2 (2026-10-01)");
         assert_eq!(shorten("abc"), "abc");
+    }
+
+    #[test]
+    fn about_version_names_the_fork_release_when_injected() {
+        assert_eq!(format_about(Some("0.1.8-dev"), "0.24.6 (abc)"), "ClickChat 0.1.8-dev (PhotoCraft 0.24.6 (abc))");
+        assert_eq!(format_about(None, "0.24.6 (dev build)"), "0.24.6 (dev build)");
+        assert_eq!(format_about(Some("  "), "0.24.6"), "0.24.6", "a blank injection counts as none");
+        assert!(about_version().contains(VERSION), "the upstream version stays visible either way");
     }
 
     #[test]

@@ -38,6 +38,12 @@
 - 실패·중단·취소 작업은 큐 창에서 지시를 고쳐 재시도할 수 있다(지금 선택한 영역에 다시 넣고, 레퍼런스 이미지는 폴더에서 복원).
 - 범위 밖: 생성형 확장·배경 제거 작업은 아직 영속 기록하지 않는다.
 
+## 릴리스 체크리스트
+
+- `.github/workflows/windows-build.yml`의 `CLICKCHAT_VERSION`을 올린다 (예: `0.1.8-dev`). 이 값 하나로 exe 파일명(`ClickChatAgentPhotoEditor-vX.Y.Z-dev.exe`), 아티팩트 이름(`clickchat-agent-photo-editor-vX.Y.Z-dev-windows-debug`), 앱 About 창의 버전 표시가 정해진다.
+- About 창 버전은 `ClickChat X.Y.Z-dev (PhotoCraft <원본 버전> (<커밋>, <빌드 날짜>))` 형식이다. 원본 Cargo 버전은 업데이터·파일 포맷이 참조하므로 덮어쓰지 않는다.
+- 푸시하면 Windows 빌드가 시작되므로, 릴리스 빌드는 사용자 승인 후에만 푸시한다.
+
 ## 백로그 (2026-12-15 정리)
 
 완료:

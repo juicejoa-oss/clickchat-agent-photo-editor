@@ -102,6 +102,31 @@ fn bounds(doc: &photocraft_doc::Document, l: &photocraft_doc::Layer) -> photocra
     }
 }
 
+// ── place recovery ──────────────────────────────────────────────────────────
+
+/// 저장된 바 위치(`at`, 캔버스 영역 왼쪽 위 기준)가 영역 밖에 있으면 자동 배치로 되돌린다.
+///
+/// 고정(pinned)된 바는 craft 오버레이의 `placed_at` 경로로 그려지는데, 이 경로는 영역
+/// 클램프를 하지 않는다(앵커+오프셋 경로는 클램프한다). 그래서 캔버스가 좁아지거나
+/// (채팅 패널 열기, 창 축소) 다른 레이아웃에서 저장된 위치를 복원하면 바가 영역 밖에
+/// 그려져 메뉴 체크는 켜져 있는데 바만 안 보이는 상태가 되고, 스스로 돌아오지 않는다.
+/// 드래그로 놓은 위치는 항상 영역 안이므로, 영역 밖 `at`는 복원이 필요한 경우뿐이다.
+/// 고정 여부(`pinned`)는 유지한다: 자동 배치로 그려진 뒤 그 자리에 다시 고정된다.
+pub(crate) fn recover_off_area_place(place: &mut crate::state::TaskBarPlace, area: egui::Rect) {
+    let Some(at) = place.at else { return };
+    // 왼쪽 위 모서리만 영역에 걸친 바도 버튼 대부분이 잘려 쓸 수 없으므로,
+    // 최소한 이만큼은 영역 안에 들어와야 제자리로 인정한다.
+    const MIN_VISIBLE: egui::Vec2 = egui::vec2(96.0, 32.0);
+    let inside = at.iter().all(|v| v.is_finite())
+        && at[0] >= 0.0
+        && at[1] >= 0.0
+        && at[0] <= (area.width() - MIN_VISIBLE.x).max(0.0)
+        && at[1] <= (area.height() - MIN_VISIBLE.y).max(0.0);
+    if !inside {
+        place.at = None;
+    }
+}
+
 // ── show ─────────────────────────────────────────────────────────────────────
 
 /// Draws the image Quick Actions contextual task bar below the canvas bottom edge.
@@ -157,6 +182,14 @@ pub fn draw(app: &mut PhotocraftApp, ui: &mut egui::Ui, area: egui::Rect) {
         return;
     }
     let r = shown.output.rect;
+    if !r.intersects(area) {
+        // 어떤 이유로든 바가 영역 밖에 그려졌으면 저장된 위치를 버리고 다음 프레임에
+        // 자동 배치로 다시 그린다. 켜져 있는데 안 보이는 상태로 남지 않게 하는 안전망.
+        app.ui.panels.task_bar = crate::state::TaskBarPlace::default();
+        app.ui.task_bar_shown = None;
+        ui.ctx().request_repaint();
+        return;
+    }
     app.ui.task_bar_shown = Some([r.min.x, r.min.y, r.max.x, r.max.y]);
 }
 
@@ -409,6 +442,49 @@ mod tests {
         assert!(crate::ai_queue_ui::has_ai_jobs(h.state()), "the AI job is in the queue or recent list");
         let [_, y0, _, y1] = h.state().ui.task_bar_shown.expect("the task bar shows");
         assert!(y1 - y0 < 120.0, "bar is {} tall, expected two rows", y1 - y0);
+    }
+
+    fn pinned_at(at: [f32; 2]) -> crate::state::TaskBarPlace {
+        let mut place = crate::state::TaskBarPlace::default();
+        place.pinned = true;
+        place.at = Some(at);
+        place
+    }
+
+    /// 영역 밖(오른쪽·아래·음수·비유한)에 저장된 고정 위치는 자동 배치로 되돌아가고,
+    /// 고정 여부는 유지된다. 영역 안 위치는 그대로 둔다.
+    #[test]
+    fn recover_off_area_place_resets_only_outside_places() {
+        let area = egui::Rect::from_min_size(egui::pos2(40.0, 80.0), egui::vec2(800.0, 600.0));
+        for at in [[5_000.0, 40.0], [60.0, 5_000.0], [-200.0, 40.0], [60.0, -200.0], [f32::NAN, 40.0], [799.0, 40.0]] {
+            let mut place = pinned_at(at);
+            recover_off_area_place(&mut place, area);
+            assert_eq!(place.at, None, "at {at:?} outside the area goes back to automatic placement");
+            assert!(place.pinned, "the pin itself is kept");
+        }
+        let mut inside = pinned_at([60.0, 40.0]);
+        recover_off_area_place(&mut inside, area);
+        assert_eq!(inside.at, Some([60.0, 40.0]), "a place inside the area is untouched");
+    }
+
+    /// 캔버스가 좁아져 고정 위치가 영역 밖이 된 바도 화면 안에 다시 나타난다
+    /// (메뉴 체크는 켜져 있는데 바만 안 보이던 버그의 회귀 테스트).
+    #[test]
+    fn bar_pinned_outside_the_canvas_comes_back_inside() {
+        use crate::app::framework::BuildApp as _;
+        let mut app = app_with_doc();
+        app.ui.panels.context_task_bar = true;
+        app.ui.extras.rulers = false;
+        app.ui.panels.task_bar = pinned_at([5_000.0, 5_000.0]);
+        let mut h = egui_kittest::Harness::builder().with_context(app.ctx().clone()).with_size(egui::vec2(1000.0, 700.0)).build_app(
+            |ui, app: &mut PhotocraftApp| {
+                egui::CentralPanel::default().show(ui, |ui| crate::canvas::testing::document_area(app, ui));
+            },
+            app,
+        );
+        h.run_steps(10);
+        let [x0, y0, x1, y1] = h.state().ui.task_bar_shown.expect("the task bar shows");
+        assert!(x0 >= 0.0 && y0 >= 0.0 && x1 <= 1000.0 && y1 <= 700.0, "bar rect [{x0}, {y0}, {x1}, {y1}] is inside the window");
     }
 
     #[test]

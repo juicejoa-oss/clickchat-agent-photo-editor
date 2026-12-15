@@ -753,6 +753,9 @@ fn canvas_controls(
     }
     // One contextual task bar per window: the active document's tile carries it, not the tile drawn last.
     if app.session.active_index() == Some(host.idx) {
+        // 모든 태스크바가 같은 저장 위치를 공유한다. 영역 밖 위치는 그리기 전에 자동 배치로
+        // 되돌려, 어떤 바든 켜진 채로 화면 밖에 그려지지 않게 한다.
+        crate::tools::place_action_bar::recover_off_area_place(&mut app.ui.panels.task_bar, bar_area);
         let mut drawn = crate::crop_task_bar::show(app, ui, bar_area);
         if primary {
             drawn |= crate::transform_task_bar::show(app, ui, bar_area);
