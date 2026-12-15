@@ -2,6 +2,8 @@
 //! per-pass entry that runs the commands the runtime's keys fired.
 
 use craft::keymap::{Chord, Platform};
+use craft::ui::runtime::commands::{FirePhase, FireSource};
+use craft::ui::runtime::windows::WindowHost;
 use egui::{Key, KeyboardShortcut, Modifiers};
 use serde_json::json;
 
@@ -338,14 +340,28 @@ pub fn clipboard_keys(ctx: &egui::Context, typing: bool, raw: &mut egui::RawInpu
     raw.events = out;
 }
 
+/// Whether an egui text edit the app drew itself (the chat panel's input, the AI queue's retry
+/// field) has the focus, outside the runtime's typing rule: the runtime keeps a focused framework
+/// field's typing keys from firing commands, but a raw `egui::TextEdit` is not one of its stops,
+/// so its keys reached the keymap as editing shortcuts (Backspace in the chat panel deleted the
+/// selected pixels or the layer). While such a field is focused its keys are the field's alone.
+pub(crate) fn raw_text_focused(ctx: &egui::Context) -> bool {
+    ctx.text_edit_focused() && !WindowHost::of(ctx).typing()
+}
+
 /// The frame's key call, once per pass: runs the commands the runtime's keys fired in the pass before
 /// ([`crate::shortcut_dispatch::run_fired`]), then the held-key work of the app; Escape is [`escape_keys`]'s. The fired list is taken,
 /// so a second pass in one frame runs only what its own input fired. The main window runs no shortcuts while the
 /// screen color picker is open.
 pub fn handle(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    let fired = std::mem::take(&mut app.framework.fired);
+    let mut fired = std::mem::take(&mut app.framework.fired);
     if crate::screen_picker::busy(app) {
         return;
+    }
+    if raw_text_focused(ctx) {
+        // Releases still run, so a tool letter held from before the field took focus gives its
+        // temporary tool back instead of sticking.
+        fired.retain(|f| f.source != FireSource::Key || f.phase == FirePhase::Release);
     }
     crate::shortcut_dispatch::run_fired(app, ctx, &fired);
     // A held tool letter released: a temporary tool gives the previous one back (#2672).
@@ -364,6 +380,10 @@ pub fn handle(app: &mut PhotocraftApp, ctx: &egui::Context) {
 /// while it still encodes (see `jobs_ui::tick`).
 pub fn escape_keys(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if crate::screen_picker::busy(app) || crate::jobs_ui::foreground_save(app).is_some() {
+        return;
+    }
+    // Esc in a raw text edit (the chat panel) leaves the field; it must not also deselect.
+    if raw_text_focused(ctx) {
         return;
     }
     handle_escape_and_view_keys(app, ctx);

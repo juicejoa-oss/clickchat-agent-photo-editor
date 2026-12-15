@@ -453,3 +453,47 @@ pub fn show_body(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use serde_json::json;
+
+    use super::state;
+    use crate::PhotocraftApp;
+    use crate::input::shortcut_dispatch::tests::{app_harness, tap};
+
+    /// Typing in the chat panel must not run editing shortcuts: Backspace deletes a character,
+    /// not the selected pixels or the layer, and a tool letter types instead of switching tools.
+    #[test]
+    fn chat_input_keeps_editing_shortcuts_out() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300, "background": "white"})).unwrap();
+        app.run("layer.new.layer", json!({"name": "Layer 1"})).unwrap();
+        app.run("edit.fill", json!({"color": "#ff0000"})).unwrap();
+        app.run("select.rect", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        let tool_before = app.ui.tool;
+        let mut h = app_harness(app);
+        {
+            let shared = state(&h.ctx);
+            let mut st = shared.lock().unwrap();
+            st.open = true;
+            st.input = "abc".to_owned();
+        }
+        h.run_steps(4);
+        h.get_by_role(Role::TextInput).click();
+        h.run_steps(3);
+        assert!(h.ctx.text_edit_focused(), "the chat input has focus");
+        tap(&mut h, egui::Key::Backspace, egui::Modifiers::NONE);
+        {
+            let shared = state(&h.ctx);
+            assert_eq!(shared.lock().unwrap().input, "ab", "Backspace deleted a character");
+        }
+        let st = h.state().session.active().unwrap();
+        assert!(st.doc.selection.is_some(), "the selection survives typing");
+        assert!(st.doc.walk().iter().any(|(_, _, l)| l.name == "Layer 1"), "the layer survives typing");
+        tap(&mut h, egui::Key::B, egui::Modifiers::NONE);
+        assert_eq!(h.state().ui.tool, tool_before, "a tool letter types instead of switching tools");
+    }
+}
