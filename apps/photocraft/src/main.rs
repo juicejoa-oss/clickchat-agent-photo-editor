@@ -23,10 +23,11 @@
 //! The first line must authenticate; subsequent request lines get reply lines.
 //! `{"id":1,"ok":true,"result":…}`. See `photocraft_ui_egui::control` for the methods.
 
-// Release builds on Windows are GUI-subsystem apps, so launching from the Start Menu or Explorer
-// doesn't open a console window. (`--help`, `--version` and usage errors then only show when
-// redirected.)
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// Windows builds (debug and release alike) are GUI-subsystem apps, so launching from the
+// Start Menu or Explorer doesn't open a console window. Logs still go to the log file
+// (`<settings dir>/logs/photocraft.log`); `--help`, `--version` and usage errors only show
+// when stdout/stderr are redirected.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod app_dirs;
