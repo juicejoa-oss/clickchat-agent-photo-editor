@@ -43,9 +43,12 @@ pub fn is_image_layer(st: &photocraft_engine::DocState, layer_id: photocraft_doc
 /// no modal tool (Crop or Type) task bar active, exactly one active image layer is selected,
 /// and it is not a group.
 fn wanted(app: &PhotocraftApp) -> bool {
-    if !app.ui.panels.context_task_bar {
-        return false;
-    }
+    app.ui.panels.context_task_bar && wanted_without_flag(app)
+}
+
+/// `wanted`에서 표시 토글만 뺀 조건. 바를 숨긴 상태에서도 다시 열기 버튼을
+/// 보여줄지 판단할 때 쓴다.
+fn wanted_without_flag(app: &PhotocraftApp) -> bool {
     if app.dialog_open() {
         return false;
     }
@@ -104,6 +107,24 @@ fn bounds(doc: &photocraft_doc::Document, l: &photocraft_doc::Layer) -> photocra
 /// Draws the image Quick Actions contextual task bar below the canvas bottom edge.
 /// Called from the active-document canvas overlay (`canvas::document_display`).
 pub fn draw(app: &mut PhotocraftApp, ui: &mut egui::Ui, area: egui::Rect) {
+    if !app.ui.panels.context_task_bar {
+        // 숨긴 바를 다시 여는 버튼: 캔버스 아래쪽 가운데에 작게 띄운다.
+        // (Window 메뉴의 Contextual Task Bar 토글로도 다시 열 수 있다.)
+        if wanted_without_flag(app) {
+            let pos = egui::pos2(area.center().x - 80.0, area.bottom() - 52.0);
+            egui::Window::new(crate::i18n::t2("Show AI instruction bar", "AI 지시 바 보이기"))
+                .id(egui::Id::unique("clickchat-show-ai-bar"))
+                .fixed_pos(pos)
+                .title_bar(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    if ui.button(crate::i18n::t2("✨ AI instruction bar", "✨ AI 지시 바")).clicked() {
+                        app.ui.panels.context_task_bar = true;
+                    }
+                });
+        }
+        return;
+    }
     if !wanted(app) {
         return;
     }
@@ -236,10 +257,11 @@ fn contents(app: &mut PhotocraftApp, ui: &mut egui::Ui, cx: &mut TaskBarCx<'_>, 
     // 5. The ••• menu
     cx.more_menu(ui);
 
-    // 6. AI 작업 수행 정도: 버튼 줄 아래에 줄바꿈해서 작게 보여준다.
+    // 6. AI 작업 수행 정도: 버튼 줄 아래 둘째 줄에 작게 보여준다.
+    // `ui.end_row()`를 쓰면 craft 바 본문의 커서가 영역 바닥으로 이동해
+    // 바가 화면 높이만큼 늘어나므로, 둘째 줄 위치는 진행 표시 쪽에서 직접 잡는다.
     #[cfg(not(target_arch = "wasm32"))]
     if crate::ai_queue_ui::has_ai_jobs(app) {
-        ui.end_row();
         crate::ai_queue_ui::task_bar_progress(app, ui);
     }
 }
@@ -366,6 +388,27 @@ mod tests {
         let mut smart = app_with_image();
         assert!(!can_remove_background(&smart), "a smart object");
         assert!(smart.run("layer.removeBackground", json!({})).is_err(), "the command refuses it as well");
+    }
+
+    /// AI 작업 진행 상태 둘째 줄이 있어도 바는 버튼 줄 + 진행 상태 한 줄 높이만 차지한다.
+    #[test]
+    fn ai_progress_second_row_keeps_bar_two_rows_tall() {
+        use crate::app::framework::BuildApp as _;
+        let mut app = app_with_doc();
+        app.ui.panels.context_task_bar = true;
+        app.ui.extras.rulers = false;
+        let ctx = egui::Context::default();
+        crate::menus::invoke(&mut app, &ctx, "edit.aiFill", json!({"prompt": "test", "wholeDocument": true})).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_context(app.ctx().clone()).with_size(egui::vec2(1000.0, 700.0)).build_app(
+            |ui, app: &mut PhotocraftApp| {
+                egui::CentralPanel::default().show(ui, |ui| crate::canvas::testing::document_area(app, ui));
+            },
+            app,
+        );
+        h.run_steps(10);
+        assert!(crate::ai_queue_ui::has_ai_jobs(h.state()), "the AI job is in the queue or recent list");
+        let [_, y0, _, y1] = h.state().ui.task_bar_shown.expect("the task bar shows");
+        assert!(y1 - y0 < 120.0, "bar is {} tall, expected two rows", y1 - y0);
     }
 
     #[test]

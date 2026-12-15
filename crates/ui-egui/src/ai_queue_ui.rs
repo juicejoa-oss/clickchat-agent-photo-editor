@@ -51,8 +51,11 @@ fn state_label(state: &str) -> &str {
 }
 
 /// 캔버스 태스크바 둘째 줄: AI 작업 수행 정도(대기·실행·완료·실패 개수와
-/// 실행 중 작업의 진행률)를 작게 보여준다. 호출 쪽이 줄바꿈(`ui.end_row()`)
-/// 뒤에 부르며, AI 작업이 없으면 줄 자체를 만들지 않는다.
+/// 실행 중 작업의 진행률)를 버튼 줄 아래에 작게 보여준다. AI 작업이 없으면
+/// 줄 자체를 만들지 않는다.
+///
+/// 둘째 줄 위치는 여기서 직접 할당한다. craft 바 본문에서 `ui.end_row()`를
+/// 부르면 커서가 영역 바닥으로 이동해 바가 화면 높이만큼 늘어난다.
 pub(crate) fn has_ai_jobs(app: &PhotocraftApp) -> bool {
     app.session.jobs_with_recent().iter().any(|job| job.command == "edit.aiFill")
 }
@@ -77,10 +80,17 @@ pub(crate) fn task_bar_progress(app: &PhotocraftApp, ui: &mut egui::Ui) {
             if failed > 0 { format!(" · failed {failed}") } else { String::new() }
         )
     };
-    ui.label(egui::RichText::new(summary).small());
+    // 버튼 줄(지금까지 쌓인 내용) 바로 아래 한 줄 높이만 할당한다.
+    let content = ui.min_rect();
+    let top = content.bottom() + ui.spacing().item_spacing.y;
+    let height = ui.spacing().interact_size.y;
+    let rect = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), top), egui::vec2(content.width().max(340.0), height));
+    ui.allocate_rect(rect, egui::Sense::empty());
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    row.label(egui::RichText::new(summary).small());
     if let Some(job) = jobs.iter().filter(|job| job.state == "running").max_by(|a, b| a.progress.total_cmp(&b.progress)) {
         let fraction = job.progress.clamp(0.0, 1.0);
-        ui.add(egui::ProgressBar::new(fraction).desired_width(140.0).text(format!("{:.0}%", (fraction * 100.0).floor())));
+        row.add(egui::ProgressBar::new(fraction).desired_width(140.0).desired_height(height).text(format!("{:.0}%", (fraction * 100.0).floor())));
     }
 }
 
