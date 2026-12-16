@@ -291,24 +291,21 @@ fn edit_fill(
     ctx.progress(0.15, "tela가 생성 중");
     let seed = if settings.seed != 0 { settings.seed } else { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64 };
     let encoded = encode_rgba(width as u32, height as u32, &rgba)?;
-    // 선택 영역 수정은 마스크를 함께 보내 canvas inpainting으로 간다.
-    // 마스크 없이 보내면 reference edit라 짧은 지시가 원본 복사로 무너진다
-    // (tela 공식 i2i 문서). 전체 문서 지시는 마스크 없이 결과 묘사로 간다.
-    let mask_png = if whole_document { None } else { Some(encode_rgba(width as u32, height as u32, &mask_rgba)?) };
+    // 실측(2026-12-17, 실제 사진): H3-Image 체크포인트의 canvas+mask
+    // inpainting은 한국어·영어 모두 지시를 반영하지 못했고, 마스크 없는
+    // reference edit + 영어 결과 묘사만 선글라스를 만들었다. 그래서 선택
+    // 영역도 전체 사진 reference edit로 보내고, 결과는 선택 안쪽만 합성해
+    // 바깥 픽셀을 지킨다. 한국어 짧은 지시는 영어 틀 안에 넣어도 반영되지
+    // 않아, 변화 없음 검수에서 걸러 영어 묘사를 안내한다.
+    let mask_png: Option<Vec<u8>> = None;
     if let Some(persist_id) = persist_id {
         crate::ai_queue::save_input_png(persist_id, &encoded);
     }
     // 공식 프롬프트 규칙: 영어로, 최종 결과 장면을 묘사하고, 지시문 자체를
     // 글자로 그리지 않는다. 사용자 지시는 그 안에 그대로 넣는다.
-    let instruction = if whole_document {
-        format!(
-            "The same photograph as <Picture 1>, identical framing, pose, lighting and background, with this change applied: {prompt}. Photorealistic detail, natural skin texture, seamless blending. No text, captions or labels in the image unless the change explicitly asks for text."
-        )
-    } else {
-        format!(
-            "{prompt}. Photorealistic detail matching the surrounding light, colors and texture of the original photograph, seamless edges, natural skin texture. No text, captions or labels."
-        )
-    };
+    let instruction = format!(
+        "The same photograph as <Picture 1>, identical framing, pose, lighting and background, with this change applied: {prompt}. Photorealistic detail, natural skin texture, seamless blending. No text, captions or labels in the image unless the change explicitly asks for text."
+    );
     let generated = crate::ai_backend::generate(settings, &crate::ai_backend::GenerateRequest {
         prompt: &instruction, image_png: Some(&encoded), mask_png: mask_png.as_deref(), reference_png: reference,
         width, height, seed, lora: &settings.minimax_lora, lora_strength: settings.minimax_lora_strength,
@@ -352,7 +349,7 @@ fn edit_fill(
             }
         }
         if counted > 0 && diff_sum / counted as f64 <= 1.0 / 255.0 && (changed as f64) < counted as f64 * 0.001 {
-            return Err(bad(CMD, "tela 결과가 원본과 거의 같아 지시가 반영되지 않았어요. 지시를 더 구체적으로 바꿔 다시 시도해 주세요."));
+            return Err(bad(CMD, "tela 결과가 원본과 거의 같아 지시가 반영되지 않았어요. 결과를 영어로 묘사해 다시 시도해 주세요 (예: red-tinted sunglasses with a black frame). 오른쪽 Muse 패널에 번역을 맡겨도 돼요."));
         }
     }
     let alpha = if whole_document {

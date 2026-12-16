@@ -703,6 +703,12 @@ fn ai_fill_rows(app: &PhotocraftApp, params: &mut Vec<Param>) {
             Err(error) => ui.label(error),
         }
     }).not_remembered());
+    params.push(Param::custom("promptHint", Label::Empty, move |ui, _, _| {
+        ui.label(crate::i18n::t2(
+            "Describe the result in English for accuracy (e.g. red-tinted sunglasses with a black frame). Ask Muse in the right panel to translate.",
+            "결과를 영어로 묘사하면 정확해요 (예: red-tinted sunglasses with a black frame). 오른쪽 Muse 패널에 번역을 맡겨도 돼요.",
+        ))
+    }).not_remembered());
     params.push(Param::custom("queueNote", Label::Empty, move |ui, _, _| {
         ui.label(crate::i18n::t2("OK queues the job. You can point at the next area and instruct again without waiting.", "확인하면 작업이 큐에 들어가요. 끝나길 기다리지 않고 다음 영역을 지목해 또 지시할 수 있어요."))
     }).not_remembered());
