@@ -52,8 +52,8 @@ pub fn app_id() -> &'static str {
 
 pub const fn name_for(identity: LaunchIdentity) -> &'static str {
     match identity {
-        LaunchIdentity::Stable => "ClickChat Agent Photo Editor",
-        LaunchIdentity::NightlyV1 => "ClickChat Agent Photo Editor Nightly",
+        LaunchIdentity::Stable => "PhotoJanMang",
+        LaunchIdentity::NightlyV1 => "PhotoJanMang Nightly",
     }
 }
 

@@ -264,6 +264,9 @@ impl PhotocraftApp {
                 self.standard_maximized = maximized;
             }
         }
+        // 오른쪽 Muse 패널 (도킹). 왼쪽 아래 떠다니는 칩은 두지 않는다.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::muse_panel::show(ui);
         // The body is the dock layout whose canvas panel draws the document area, or Home.
         AppShell::new(WindowKey::main())
             .window_title(window_title)
@@ -308,8 +311,6 @@ impl PhotocraftApp {
         jobs_ui::dialog(self, ui);
         #[cfg(not(target_arch = "wasm32"))]
         crate::ai_queue_ui::show(self, ui);
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::bridge_status::show(ui);
         updates_ui::show(self, &ctx);
         // The Keyboard Shortcuts dialog draws while its session is open.
         prefs_ui::show_shortcuts(self, ui);

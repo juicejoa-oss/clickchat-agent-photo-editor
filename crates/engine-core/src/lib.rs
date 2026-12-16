@@ -8,6 +8,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod ai_queue;
+pub mod ai_backend;
+pub mod ai_settings;
 mod action_history;
 mod actions_record;
 pub mod adjust_params;

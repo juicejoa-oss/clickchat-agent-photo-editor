@@ -1,5 +1,21 @@
 # 제품
 
+- 제품명: **PhotoJanMang (포토잔망)** — 시리즈 FilmJanMang, VectorJanMang
+- 기반: PhotoCraft (storytold/photocraft) MIT/Apache-2.0 포크
+- 생성·편집 백엔드 (2026-12-17 확정): tela(sfumato-ai/tela) 단일 바이너리
+  OpenAI 호환 서버(127.0.0.1:8765) + MiniMax-H3-Image만.
+  ComfyUI, Krea 2, MOSS-Image, Qwen, FLUX, Muse 단독 브리지 생성은 폐기.
+- 양자화: 최소 양자화(INT4/W4A8) 기본, 에이전트가 tela·모델 다운로드·업그레이드.
+- 빈 캔버스 바로 생성, 선택 영역 수정은 전체 사진 맥락 + 선택 안쪽만 합성,
+  카메라 각도 유지 지시. 경계 부드럽게 기본값 0.
+- 화면: 오른쪽 Muse 패널(웹뷰 내장은 로그인 유지 확인 후), 작은 로딩창,
+  위쪽 미니패널·Muse 아이콘, 왼쪽 아래 겹침 제거. 릴리스 빌드.
+- PC 폴더: D:\muse1\photojanmang (inbox/work/output/tools/tela/models).
+  옛 D:\muse1\clickchat-photo-editor는 삭제됨, 다시 만들지 않는다.
+- 계획 문서: workspace/proactivity/photojanmang-r10-plan/PhotoJanMang-R10-새계획.md
+
+## 이전 방향 기록 (superseded)
+
 - 제품명: **ClickChat Agent Photo Editor (클릭챗 에이전트 포토 에디터)**
 - 기반: PhotoCraft (storytold/photocraft) MIT/Apache-2.0 포크
 - AI 패널 양식 참고: PhotoCraft R10 (bjjmusic/photocraft-r10) — 라이선스 고지 포함

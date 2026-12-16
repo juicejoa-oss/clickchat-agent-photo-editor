@@ -9,7 +9,7 @@ use photocraft_codecs::{ChannelLayout, SampleType};
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/256x256/apps/ai.storyteller.photocraft.png");
 
 /// 스플래시가 떠 있는 최소 시간(초). 메인 창 첫 프레임이 그려진 뒤부터 잰다.
-const SHOW_SECS: f64 = 1.4;
+const SHOW_SECS: f64 = 0.9;
 /// 사라지는 페이드 시간(초).
 const FADE_SECS: f64 = 0.3;
 
@@ -50,17 +50,18 @@ pub fn show(ui: &mut egui::Ui) {
         .fixed_pos(screen.min)
         .interactable(false)
         .show(&ctx, |ui| {
-            // 아이콘과 같은 코랄 배경 (clickchat-photo 아이콘 기준).
+            // 화면 전체를 덮지 않는 작은 로딩 카드만 가운데 띄운다.
+            let card = egui::Rect::from_center_size(screen.center(), egui::vec2(340.0, 250.0));
             let bg = egui::Color32::from_rgb(255, 107, 86).gamma_multiply(alpha);
-            ui.painter().rect_filled(screen, 0.0, bg);
-            ui.allocate_rect(screen, egui::Sense::hover());
-            let center = screen.center();
+            ui.painter().rect_filled(card, 18.0, bg);
+            ui.allocate_rect(card, egui::Sense::hover());
+            let center = card.center();
             let coral = egui::Color32::from_rgb(27, 34, 54).gamma_multiply(alpha);
             let white = egui::Color32::WHITE.gamma_multiply(alpha);
             let dim = egui::Color32::from_rgb(255, 225, 218).gamma_multiply(alpha);
             // 아이콘의 점선 선택 영역 테두리.
             {
-                let border = egui::Rect::from_center_size(center, egui::vec2(460.0, 380.0));
+                let border = egui::Rect::from_center_size(center, egui::vec2(316.0, 226.0));
                 let stroke = egui::Stroke::new(2.5, white);
                 let dash = 14.0;
                 let gap = 10.0;
@@ -83,20 +84,20 @@ pub fn show(ui: &mut egui::Ui) {
                 }
             }
             if let Some(icon) = icon_texture(&ctx) {
-                let size = egui::vec2(128.0, 128.0);
-                let rect = egui::Rect::from_center_size(center + egui::vec2(0.0, -90.0), size);
+                let size = egui::vec2(72.0, 72.0);
+                let rect = egui::Rect::from_center_size(center + egui::vec2(0.0, -62.0), size);
                 ui.painter().image(icon.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), white);
             }
             let painter = ui.painter();
             painter.text(
-                center + egui::vec2(0.0, 8.0),
+                center + egui::vec2(0.0, -8.0),
                 egui::Align2::CENTER_CENTER,
-                "ClickChat Agent Photo Editor",
-                egui::FontId::proportional(30.0),
+                "PhotoJanMang",
+                egui::FontId::proportional(26.0),
                 white,
             );
             painter.text(
-                center + egui::vec2(0.0, 42.0),
+                center + egui::vec2(0.0, 20.0),
                 egui::Align2::CENTER_CENTER,
                 version,
                 egui::FontId::proportional(16.0),
@@ -107,11 +108,11 @@ pub fn show(ui: &mut egui::Ui) {
             for i in 0..3 {
                 let phase = (t * 2.2 + i as f64 * 0.9).sin() * 0.5 + 0.5;
                 let r = 4.0 + phase as f32 * 3.0;
-                let pos = center + egui::vec2((i as f32 - 1.0) * 28.0, 88.0);
+                let pos = center + egui::vec2((i as f32 - 1.0) * 24.0, 58.0);
                 painter.circle_filled(pos, r, coral.gamma_multiply(0.35 + phase as f32 * 0.65));
             }
             painter.text(
-                center + egui::vec2(0.0, 118.0),
+                center + egui::vec2(0.0, 86.0),
                 egui::Align2::CENTER_CENTER,
                 crate::i18n::t2("Loading…", "불러오는 중…"),
                 egui::FontId::proportional(14.0),

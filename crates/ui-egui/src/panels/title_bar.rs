@@ -22,7 +22,16 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 crate::menus::menu_bar(app, ui);
             }
         },
-        |_, _| {},
+        |ui, _| {
+            // 위쪽 아이콘: 미니패널 전환, 오른쪽 Muse 패널 토글.
+            if ui.small_button(crate::i18n::t2("🗔 Mini", "🗔 미니패널")).clicked() {
+                crate::mini_panel::toggle(ui.ctx());
+            }
+            let muse_open = crate::muse_panel::is_open(ui.ctx());
+            if ui.selectable_label(muse_open, "Muse").clicked() {
+                crate::muse_panel::toggle(ui.ctx());
+            }
+        },
     );
     // The bar never closes the window: File › Exit asks about unsaved work first.
     if out.close_requested {

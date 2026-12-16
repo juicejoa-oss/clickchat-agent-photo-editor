@@ -34,6 +34,18 @@ fn exit(ctx: &egui::Context, st: &mut MiniState) {
     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.max(egui::vec2(900.0, 600.0))));
 }
 
+/// 위쪽 제목 바 아이콘에서 미니패널을 켜고 끈다.
+pub fn toggle(ctx: &egui::Context) {
+    let shared = state(ctx);
+    if let Ok(mut st) = shared.lock() {
+        if st.active == Some(true) {
+            exit(ctx, &mut st);
+        } else {
+            enter(ctx, &mut st);
+        }
+    }
+}
+
 /// 매 프레임 호출한다.
 pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
@@ -48,17 +60,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
     }
     if st.active != Some(true) {
-        // 일반 모드: 왼쪽 아래 작은 진입 버튼.
-        egui::Window::new("clickchat-mini-enter")
-            .id(egui::Id::unique("clickchat-mini-enter"))
-            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -8.0))
-            .title_bar(false)
-            .resizable(false)
-            .show(&ctx, |ui| {
-                if ui.small_button(crate::i18n::t2("🗔 Mini panel", "🗔 미니패널")).clicked() {
-                    enter(&ctx, &mut st);
-                }
-            });
+        // 진입은 위쪽 제목 바 아이콘으로만 한다 (왼쪽 아래 겹침 제거).
         return;
     }
 
@@ -83,7 +85,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     .layout(egui::Layout::top_down(egui::Align::LEFT)),
             );
             panel.horizontal(|ui| {
-                ui.heading("ClickChat");
+                ui.heading("PhotoJanMang");
                 ui.label(egui::RichText::new(crate::i18n::t2("Mini panel", "미니패널")).weak());
             });
             panel.add_space(6.0);

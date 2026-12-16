@@ -379,8 +379,8 @@ pub fn specs() -> Vec<CommandSpec> {
             content_aware_fill
         ),
         #[cfg(not(target_arch = "wasm32"))]
-        spec!("edit.aiFill", "AI Fill (Muse)…", ["Edit"], None,
-            r#"{"model":text,"lora":text,"quality":text,"prompt":text,"softness":0..24=0,"referencePng":text,"wholeDocument":bool=false}"#,
+        spec!("edit.aiFill", "AI Instruction…", ["Edit"], None,
+            r#"{"mode":text,"tier":text,"model":text,"lora":text,"loraStrength":0..2=1,"quality":text,"prompt":text,"softness":0..24=0,"referencePng":text,"wholeDocument":bool=false}"#,
             ai_fill::available, ai_fill::fill),
         #[cfg(not(target_arch = "wasm32"))]
         spec!("edit.aiExpand", "Generative Expand (Muse)", [], None,

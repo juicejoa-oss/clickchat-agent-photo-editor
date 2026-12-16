@@ -1,28 +1,30 @@
-# ClickChat Agent Photo Editor (클릭챗 에이전트 포토 에디터)
+# PhotoJanMang (포토잔망)
 
 Click to point. Chat to instruct. Your AI agent edits — even while you sleep.
 
 클릭해서 지목하고, 말로 지시하는 AI 사진 편집기.
 
-영역을 클릭해 지목해 AI 지시를 큐에 넣고, 에이전트와의 메인 채팅에서
-알려주면 사용자 본인의 Muse가 로컬 브리지를 통해 처리해 레이어로
-돌려줍니다. 편집기 안 실시간 채팅·폴링은 없습니다.
-생성 작업에는 선택 영역 크롭이 아니라 전체 사진이 맥락으로 들어가고,
-결과는 선택 영역 안쪽만 새 레이어로 얹힙니다.
-ComfyUI나 GPU, 대용량 모델 설치가 필요 없습니다.
+생성·수정은 tela(sfumato-ai/tela) 단일 바이너리의 OpenAI 호환 서버
+(기본 127.0.0.1:8765)로 MiniMax-H3-Image만 사용합니다. ComfyUI, Krea 2,
+MOSS-Image, Qwen, FLUX는 쓰지 않습니다. 사양이 낮은 PC를 위해 최소
+양자화(INT4/W4A8)를 기본으로 하고, 에이전트가 tela와 모델을 내려받아
+업그레이드할 수 있습니다. 빈 캔버스에서 바로 생성하고, 선택 영역 수정은
+전체 사진을 맥락으로 보내 선택 안쪽만 새 레이어로 합성합니다.
+오른쪽 Muse 패널에서 대화하고, 작업은 비동기 큐로 처리됩니다.
 
 > 상태: 초기 개발 중. 아직 배포본이 아닙니다.
 >
 > 이 저장소는 오픈소스 [PhotoCraft](https://github.com/storytold/photocraft)
-> (MIT OR Apache-2.0)의 포크입니다. AI 패널 양식은 PhotoCraft R10
-> (bjjmusic/photocraft-r10)을 참고했고, 라이선스 고지는 `NOTICE`와
+> (MIT OR Apache-2.0)의 포크입니다. 라이선스 고지는 `NOTICE`와
 > `ATTRIBUTION.md`에 있습니다. PhotoCraft/ArtCraft 이름과 로고는
 > 원저작자의 상표이며 이 제품의 이름이 아닙니다.
+> tela는 BUSL-1.1이며, MiniMax-H3-Image 가중치는 별도 라이선스를 따릅니다.
 > Muse와 연동되는 편집기라는 설명은 사실 서술이며, Meta의 공식 제품이 아닙니다.
 
 ---
 
 ## 원본 PhotoCraft README (참고용)
+
 
 <p align="center">
   <a href="https://getartcraft.com/">

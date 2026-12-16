@@ -587,7 +587,38 @@ pub(crate) fn custom_shape_image(path: Option<&photocraft_doc::vector::Path>) ->
 /// 확인(OK)하면 작업이 큐에 들어가고 다이얼로그는 닫힌다. 완료를 기다리지 않는다.
 #[cfg(not(target_arch = "wasm32"))]
 fn ai_fill_rows(app: &PhotocraftApp, params: &mut Vec<Param>) {
-    params.retain(|p| !matches!(p.key.as_str(), "model" | "lora" | "referencePng"));
+    params.retain(|p| !matches!(p.key.as_str(), "model" | "referencePng"));
+    // 모델·양자화·LoRA 설정 행. 기본은 최소 양자화, MiniMax는 직접 다운로드.
+    for param in params.iter_mut() {
+        match param.key.as_str() {
+            "mode" => {
+                *param = Param::new("mode", Label::from(crate::i18n::t2("Model", "모델")), ParamKind::choice(
+                    vec![
+                        ("auto".into(), Label::from(crate::i18n::t2("Auto (generate / edit)", "자동 (생성/수정)"))),
+                        ("minimax".into(), Label::from("MiniMax H3 Image")),
+                    ],
+                    Some("auto".into()),
+                ));
+            }
+            "tier" => {
+                *param = Param::new("tier", Label::from(crate::i18n::t2("Quantization", "양자화 등급")), ParamKind::choice(
+                    vec![
+                        ("minimal".into(), Label::from(crate::i18n::t2("Minimal (default)", "최소 (기본)"))),
+                        ("balanced".into(), Label::from(crate::i18n::t2("Balanced", "균형"))),
+                        ("quality".into(), Label::from(crate::i18n::t2("Quality", "품질"))),
+                    ],
+                    Some("minimal".into()),
+                ));
+            }
+            "lora" => {
+                *param = Param::new("lora", Label::from("LoRA"), ParamKind::text(""));
+            }
+            "loraStrength" => {
+                param.label = Label::from(crate::i18n::t2("LoRA strength", "LoRA 강도"));
+            }
+            _ => {}
+        }
+    }
     for param in params.iter_mut() {
         match param.key.as_str() {
             "quality" => {

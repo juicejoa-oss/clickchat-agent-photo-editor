@@ -241,9 +241,10 @@ fn contents(app: &mut PhotocraftApp, ui: &mut egui::Ui, cx: &mut TaskBarCx<'_>, 
         #[cfg(not(target_arch = "wasm32"))]
         {
             let has_selection = st.doc.selection.as_ref().is_some_and(|mask| !mask.content_bounds().intersect(&st.doc.bounds()).is_empty());
-            if Button::new(crate::i18n::t2("AI instruction", "AI 지시")).icon(IconSpec::svg(IconId::new("wand_sparkles"))).enabled(has_selection).show(ui).clicked() {
+            if Button::new(crate::i18n::t2("AI instruction", "AI 지시")).icon(IconSpec::svg(IconId::new("wand_sparkles"))).show(ui).clicked() {
                 set_active(app);
-                if let Err(e) = crate::menus::invoke(app, ctx, "edit.aiFill", json!({})) {
+                // 선택이 없으면 빈 캔버스/전체 문서 생성으로 넣는다.
+                if let Err(e) = crate::menus::invoke(app, ctx, "edit.aiFill", json!({"wholeDocument": !has_selection})) {
                     crate::notices::error(app, e);
                 }
             }
