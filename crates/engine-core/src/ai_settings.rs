@@ -1,4 +1,4 @@
-//! PhotoJanMang AI 설정: ComfyUI 연결, 모델 양자화 등급, LoRA.
+//! PhotoJanMang AI 설정: tela 연결, 모델 양자화 등급, LoRA.
 //!
 //! 기본값은 사양이 낮은 PC를 위한 **최소 양자화(minimal)** 다. 에이전트가
 //! 붙어 있으므로, GPU 사양이 좋으면 에이전트가 상위 등급 모델을 내려받아
@@ -65,7 +65,7 @@ pub fn model_files(tier: ModelTier) -> ModelFiles {
             ModelTier::Quality => "minimax_h3_image_pruned_bf16.safetensors",
         },
         minimax_clip: "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
-        minimax_vae: "minimax_h3_image_vae_fp16.safetensors",
+        minimax_vae: "ostris_h3_image_vae_fp16.safetensors",
     }
 }
 
@@ -87,11 +87,14 @@ pub struct AiSettings {
     pub backend: BackendKind,
     /// tela serve 포트 (기본 8765).
     pub tela_port: u16,
-    /// tela 실행 파일 경로 (사용자 지정).
+    /// tela 실행 파일 경로. 비어 있으면 기존 설치를 자동 감지한다.
     pub tela_path: String,
-    /// 기존 ComfyUI 설치 폴더 (사용자 지정). 비어 있으면 미확인.
+    /// 모델 폴더. 비어 있으면 기존 모델 폴더를 자동 감지한다.
+    pub models_dir: String,
     /// 모델 양자화 등급. 기본 minimal.
     pub tier: ModelTier,
+    /// 이미지 VAE 파일명. 기본은 화질 개선용 Ostris H3 Image VAE.
+    pub image_vae: String,
     pub minimax_lora: String,
     pub minimax_lora_strength: f32,
     pub seed: u64,
@@ -100,10 +103,12 @@ pub struct AiSettings {
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
-            backend: BackendKind::Undecided,
+            backend: BackendKind::Tela,
             tela_port: 8765,
             tela_path: String::new(),
+            models_dir: String::new(),
             tier: ModelTier::Minimal,
+            image_vae: "ostris_h3_image_vae_fp16.safetensors".into(),
             minimax_lora: String::new(),
             minimax_lora_strength: 1.0,
             seed: 0,
@@ -113,6 +118,55 @@ impl Default for AiSettings {
 
 pub fn settings_path() -> Option<PathBuf> {
     crate::ai_queue::queue_dir().and_then(|dir| dir.parent().map(|parent| parent.join("ai-settings.json")))
+}
+
+/// 기존 tela 설치 후보 (중복 설치 방지: 있는 것을 먼저 쓴다).
+pub const TELA_CANDIDATES: &[&str] = &[
+    r"D:\muse6\tela\current\bin\tela.exe",
+    r"D:\muse1\photojanmang\tela\bin\tela.exe",
+];
+/// 기존 모델 폴더 후보.
+pub const MODELS_CANDIDATES: &[&str] = &[r"D:\models", r"D:\muse1\photojanmang\models"];
+
+impl AiSettings {
+    /// 설정값이 없으면 기존 설치를 감지한다. 다른 사용자 PC에서는
+    /// 에이전트가 tela·모델을 받아 photojanmang 폴더에 넣는 구조다.
+    pub fn resolved_tela_path(&self) -> String {
+        if !self.tela_path.is_empty() {
+            return self.tela_path.clone();
+        }
+        TELA_CANDIDATES.iter().find(|c| std::path::Path::new(c).exists()).map(|c| c.to_string()).unwrap_or_default()
+    }
+    pub fn resolved_models_dir(&self) -> String {
+        if !self.models_dir.is_empty() {
+            return self.models_dir.clone();
+        }
+        MODELS_CANDIDATES.iter().find(|c| std::path::Path::new(c).join("diffusion_models").exists())
+            .map(|c| c.to_string()).unwrap_or_default()
+    }
+    /// 등급 파일이 모델 폴더에 없으면, 이미 있는 MiniMax 이미지
+    /// 체크포인트(int8 등)를 우선 쓴다 (중복 다운로드 방지).
+    pub fn resolved_model_file(&self) -> String {
+        let wanted = model_files(self.tier).minimax_model;
+        let dir = self.resolved_models_dir();
+        if dir.is_empty() {
+            return wanted.to_owned();
+        }
+        let diffusion = std::path::Path::new(&dir).join("diffusion_models");
+        if diffusion.join(wanted).exists() {
+            return wanted.to_owned();
+        }
+        for fallback in [
+            "minimax_h3_image_pruned_int8_convrot.safetensors",
+            "minimax_h3_image_pruned_w4a8.safetensors",
+            "minimax_h3_image_pruned_bf16.safetensors",
+        ] {
+            if diffusion.join(fallback).exists() {
+                return fallback.to_owned();
+            }
+        }
+        wanted.to_owned()
+    }
 }
 
 pub fn load() -> AiSettings {
@@ -154,7 +208,8 @@ pub fn write_upgrade_request(vram_gb: Option<f32>) -> Result<PathBuf, String> {
         "tela": {
             "repo": "https://github.com/sfumato-ai/tela",
             "windows_install": "irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex",
-            "serve": format!("tela serve --checkpoint {} --quant dit={} --listen 127.0.0.1:8765", files.minimax_model, match recommended { ModelTier::Minimal => "int4", ModelTier::Balanced => "int8", ModelTier::Quality => "int8" }),
+            "serve": format!("tela serve --models <models_dir> --checkpoint <models_dir>/diffusion_models/{} --image-vae <models_dir>/vae/{} --listen 127.0.0.1:8765", settings.resolved_model_file(), settings.image_vae),
+            "existing_install_first": {"tela_candidates": TELA_CANDIDATES, "models_candidates": MODELS_CANDIDATES, "note": "Use an existing tela/models install first; do not duplicate-download."},
             "license": "BUSL-1.1 (free under $1M revenue/funding; hosted API or >=$1M production needs commercial license)",
         },
         "minimax_files": {
@@ -163,7 +218,7 @@ pub fn write_upgrade_request(vram_gb: Option<f32>) -> Result<PathBuf, String> {
             "text_encoders": [files.minimax_clip],
             "vae": [files.minimax_vae],
         },
-        "instruction": "Install tela (Windows portable fatbin), download the MiniMax-H3-Image files for recommended_tier (minimal INT4/W4A8 by default), start tela serve on 127.0.0.1:8765, verify GET /health, then set tier in ai-settings.json. Keep minimal files as fallback.",
+        "instruction": "First check for an existing tela/models install (candidates above) and use it. Otherwise install tela (Windows portable fatbin), download the MiniMax-H3-Image files for recommended_tier (minimal INT4/W4A8 by default), start tela serve on 127.0.0.1:8765, verify GET /health, then set tier in ai-settings.json. Keep minimal files as fallback.",
     });
     std::fs::write(&path, serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     Ok(path)

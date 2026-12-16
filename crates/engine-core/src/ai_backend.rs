@@ -5,7 +5,7 @@
 use base64::Engine as _;
 use std::time::Duration;
 
-use crate::ai_settings::{AiSettings, model_files};
+use crate::ai_settings::AiSettings;
 
 pub struct GenerateRequest<'a> {
     pub prompt: &'a str,
@@ -25,7 +25,7 @@ fn data_uri(png: &[u8]) -> String {
 /// tela serve에 생성·수정을 요청하고 결과 PNG를 돌려준다.
 /// tela가 안 떠 있으면 에이전트 설치·실행 안내를 담은 오류를 낸다.
 pub fn generate(settings: &AiSettings, request: &GenerateRequest<'_>) -> Result<Vec<u8>, String> {
-    let files = model_files(settings.tier);
+    let model_file = settings.resolved_model_file();
     let mut options: Vec<String> = Vec::new();
     if request.lora.trim().is_empty() {
         options.push("lora=none".into());
@@ -33,7 +33,7 @@ pub fn generate(settings: &AiSettings, request: &GenerateRequest<'_>) -> Result<
         options.push(format!("lora={}:{}:branch", request.lora.trim(), request.lora_strength));
     }
     let mut body = serde_json::json!({
-        "model": files.minimax_model,
+        "model": model_file,
         "prompt": request.prompt,
         "size": format!("{}x{}", request.width, request.height),
         "seed": request.seed,
