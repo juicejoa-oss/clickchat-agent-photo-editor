@@ -1,10 +1,6 @@
-//! 오른쪽 Muse 패널: 대화(웹뷰 자리)와 AI 백엔드·모델 설정.
-//!
-//! 웹뷰 내장(wry/WebView2 자식 창)은 로그인 유지 스파이크 후 확정한다.
-//! 그 전에는 muse.ai를 앱 모드 창으로 여는 버튼을 두고, 패널 아래에
-//! 백엔드·양자화 등급·LoRA 설정을 둔다. 생성 백엔드는 방향 전환 검토
-//! 중이라 기본값이 미확정이며, tela 안은 127.0.0.1:8765 OpenAI 호환
-//! API + MiniMax-H3-Image다.
+//! 오른쪽 Muse 패널: muse.ai 내장 웹뷰(Windows WebView2 자식 창)와
+//! AI 백엔드·모델 설정. 웹뷰 사용자 데이터 폴더를 영속시켜 로그인 유지.
+//! 생성은 tela 127.0.0.1:8765 OpenAI 호환 API + MiniMax-H3-Image만 쓴다.
 
 use std::sync::{Arc, Mutex};
 
@@ -32,14 +28,55 @@ pub fn is_open(ctx: &egui::Context) -> bool {
     state(ctx).lock().map(|st| st.open).unwrap_or(false)
 }
 
+/// 편집기 메인 창 HWND. 앱 시작 때 한 번 등록한다 (Windows 웹뷰 부모 창).
+static PARENT_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn set_parent_hwnd(hwnd: isize) {
+    PARENT_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+}
+
+thread_local! {
+    /// 내장 웹뷰는 UI 스레드에만 산다 (WebView2 자식 창).
+    static WEBVIEW: std::cell::RefCell<Option<photocraft_muse_webview::MuseWebView>> = const { std::cell::RefCell::new(None) };
+}
+
+fn webview_data_dir() -> std::path::PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|a| !a.is_empty()) {
+        return std::path::PathBuf::from(appdata).join("Photocraft").join("muse-webview");
+    }
+    std::env::temp_dir().join("photojanmang-muse-webview")
+}
+
+/// 패널 안 `rect`(논리 좌표)에 웹뷰를 맞춘다. 처음 열릴 때 만들고,
+/// 이후에는 위치·크기·표시만 갱신한다. 오류 문구가 있으면 돌려준다.
+fn sync_webview(rect: egui::Rect, visible: bool) -> Option<String> {
+    WEBVIEW.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() && visible {
+            let hwnd = PARENT_HWND.load(std::sync::atomic::Ordering::Relaxed);
+            if hwnd == 0 {
+                return Some(crate::i18n::t2("Embedded webview is not ready yet.", "내장 웹뷰가 아직 준비되지 않았어요.").to_owned());
+            }
+            *slot = Some(photocraft_muse_webview::MuseWebView::new(
+                hwnd,
+                webview_data_dir(),
+                photocraft_muse_webview::ViewRect { x: rect.min.x, y: rect.min.y, width: rect.width(), height: rect.height() },
+            ));
+        }
+        let view = slot.as_ref()?;
+        if visible {
+            view.set_bounds(photocraft_muse_webview::ViewRect { x: rect.min.x, y: rect.min.y, width: rect.width(), height: rect.height() });
+        }
+        view.set_visible(visible);
+        view.error().map(str::to_owned)
+    })
+}
+
 fn open_muse_window() {
-    // WebView2 내장 확정 전 임시 경로: Edge 앱 모드(없으면 기본 브라우저).
+    // 웹뷰를 띄우지 못했을 때의 예비 경로: Edge 앱 모드(없으면 기본 브라우저).
     #[cfg(windows)]
     {
-        let spawned = std::process::Command::new("msedge")
-            .args(["--app=https://muse.ai"])
-            .spawn()
-            .is_ok();
+        let spawned = std::process::Command::new("msedge").args(["--app=https://muse.ai"]).spawn().is_ok();
         if spawned {
             return;
         }
@@ -56,6 +93,7 @@ pub fn show(ui: &mut egui::Ui) {
     let shared = state(&ctx);
     let open = shared.lock().map(|st| st.open).unwrap_or(false);
     if !open {
+        sync_webview(egui::Rect::NOTHING, false);
         return;
     }
     let screen = ctx.content_rect();
@@ -79,12 +117,15 @@ pub fn show(ui: &mut egui::Ui) {
                     st.open = false;
                 }
             });
-            ui.label(crate::i18n::t2(
-                "Chat with Muse here. The embedded webview is being verified; for now it opens as an app window.",
-                "여기서 Muse와 대화해요. 내장 웹뷰는 로그인 유지 확인 중이라, 지금은 앱 창으로 열려요.",
-            ));
-            if ui.button(crate::i18n::t2("Open Muse", "Muse 열기")).clicked() {
-                open_muse_window();
+            // muse.ai 내장 웹뷰 자리. 실제 WebView2 자식 창이 이 영역에 겹쳐 뜬다.
+            let web_height = (screen.height() * 0.52).max(280.0);
+            let (web_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), web_height), egui::Sense::hover());
+            let web_error = sync_webview(web_rect, st.open);
+            if let Some(error) = web_error {
+                ui.label(egui::RichText::new(error).color(ui.visuals().error_fg_color));
+                if ui.button(crate::i18n::t2("Open Muse in a window instead", "대신 창으로 Muse 열기")).clicked() {
+                    open_muse_window();
+                }
             }
             ui.separator();
             ui.heading(crate::i18n::t2("AI backend & models", "AI 백엔드·모델"));

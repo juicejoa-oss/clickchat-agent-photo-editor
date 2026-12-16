@@ -287,7 +287,6 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
             match crate::jobs_ui::run(app, "edit.aiFill", params) {
                 Ok(_) => {
-                    crate::bridge_status::ensure_started();
                     app.ui.status = crate::i18n::t2("AI job queued again.", "AI 작업을 큐에 다시 넣었어요.").into();
                     app.ui.status_error = false;
                     if let Ok(mut guard) = state.lock() {

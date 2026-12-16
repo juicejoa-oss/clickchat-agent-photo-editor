@@ -47,7 +47,7 @@ impl ModelTier {
     }
 }
 
-/// 등급별 모델 파일 세트 (ComfyUI `models/` 하위 폴더 기준).
+/// 등급별 모델 파일 세트 (모델 폴더 하위 구조 기준).
 #[derive(Clone, Debug, Serialize)]
 pub struct ModelFiles {
     /// MiniMax H3 Image (선택 모델, 사용자가 직접 내려받는다).
@@ -69,16 +69,14 @@ pub fn model_files(tier: ModelTier) -> ModelFiles {
     }
 }
 
-/// 생성 백엔드. 방향 전환 검토 중이라 기본값은 미확정(Undecided)이다.
+/// 생성 백엔드. tela serve OpenAI 호환 API + MiniMax-H3-Image만 쓴다.
+/// 옛 설정 파일의 다른 값(comfy 등)은 tela로 읽는다.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendKind {
-    Undecided,
     #[default]
-    /// tela serve OpenAI 호환 API + MiniMax-H3-Image (검토 안).
+    #[serde(other)]
     Tela,
-    /// ComfyUI (보류 중, 기본값 아님).
-    Comfy,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,10 +119,7 @@ pub fn settings_path() -> Option<PathBuf> {
 }
 
 /// 기존 tela 설치 후보 (중복 설치 방지: 있는 것을 먼저 쓴다).
-pub const TELA_CANDIDATES: &[&str] = &[
-    r"D:\muse6\tela\current\bin\tela.exe",
-    r"D:\muse1\photojanmang\tela\bin\tela.exe",
-];
+pub const TELA_CANDIDATES: &[&str] = &[r"D:\muse6\tela\current\bin\tela.exe", r"D:\muse1\photojanmang\tela\bin\tela.exe"];
 /// 기존 모델 폴더 후보.
 pub const MODELS_CANDIDATES: &[&str] = &[r"D:\models", r"D:\muse1\photojanmang\models"];
 
@@ -141,8 +136,7 @@ impl AiSettings {
         if !self.models_dir.is_empty() {
             return self.models_dir.clone();
         }
-        MODELS_CANDIDATES.iter().find(|c| std::path::Path::new(c).join("diffusion_models").exists())
-            .map(|c| c.to_string()).unwrap_or_default()
+        MODELS_CANDIDATES.iter().find(|c| std::path::Path::new(c).join("diffusion_models").exists()).map(|c| c.to_string()).unwrap_or_default()
     }
     /// 등급 파일이 모델 폴더에 없으면, 이미 있는 MiniMax 이미지
     /// 체크포인트(int8 등)를 우선 쓴다 (중복 다운로드 방지).
@@ -156,11 +150,9 @@ impl AiSettings {
         if diffusion.join(wanted).exists() {
             return wanted.to_owned();
         }
-        for fallback in [
-            "minimax_h3_image_pruned_int8_convrot.safetensors",
-            "minimax_h3_image_pruned_w4a8.safetensors",
-            "minimax_h3_image_pruned_bf16.safetensors",
-        ] {
+        for fallback in
+            ["minimax_h3_image_pruned_int8_convrot.safetensors", "minimax_h3_image_pruned_w4a8.safetensors", "minimax_h3_image_pruned_bf16.safetensors"]
+        {
             if diffusion.join(fallback).exists() {
                 return fallback.to_owned();
             }
@@ -170,10 +162,7 @@ impl AiSettings {
 }
 
 pub fn load() -> AiSettings {
-    settings_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    settings_path().and_then(|path| std::fs::read_to_string(path).ok()).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
 pub fn save(settings: &AiSettings) -> Result<(), String> {
@@ -186,7 +175,7 @@ pub fn save(settings: &AiSettings) -> Result<(), String> {
 }
 
 /// 에이전트 업그레이드 요청을 남긴다. 에이전트(Muse)가 이 파일을 보고
-/// GPU 사양에 맞는 등급의 모델을 ComfyUI `models/`에 내려받은 뒤
+/// GPU 사양에 맞는 등급의 모델을 모델 폴더에 내려받은 뒤
 /// `ai-settings.json`의 `tier`를 올린다. 편집기는 다운로드하지 않는다.
 pub fn write_upgrade_request(vram_gb: Option<f32>) -> Result<PathBuf, String> {
     let settings = load();

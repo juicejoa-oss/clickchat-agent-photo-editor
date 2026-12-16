@@ -44,6 +44,7 @@ photocraft-engine-core = { path = "crates/engine-core" }
 photocraft-engine-paint = { path = "crates/engine-paint" }
 photocraft-engine-vector = { path = "crates/engine-vector" }
 photocraft-ui-egui = { path = "crates/ui-egui" }
+photocraft-muse-webview = { path = "crates/muse-webview" }
 photocraft-testkit = { path = "crates/testkit" }
 # Pen tablet input on every desktop (craft-libs `craft-tablet`; its `unsafe` platform calls live in craft-appkit,
 # craft-win32 and craft-wayland; `egui` is its egui adapter).

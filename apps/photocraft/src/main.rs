@@ -753,6 +753,16 @@ fn main() -> eframe::Result {
             // Before the first pass: the one install of the craft runtime must see every pass from
             // the first (R71); the app then runs on that context.
             PhotocraftApp::setup_window_with_preferences(&cc.egui_ctx, Default::default(), decision, services::config_dir().as_deref(), &interface);
+            // 오른쪽 Muse 웹뷰(WebView2 자식 창)의 부모 창을 등록한다.
+            #[cfg(windows)]
+            {
+                use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+                if let Ok(handle) = cc.window_handle()
+                    && let RawWindowHandle::Win32(win32) = handle.as_raw()
+                {
+                    photocraft_ui_egui::muse_panel::set_parent_hwnd(win32.hwnd.get());
+                }
+            }
             let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), session, services);
             app.open_suite(&cc.egui_ctx);
             app.min_frame_ms = uncapped.then_some(1000.0 / 240.0);

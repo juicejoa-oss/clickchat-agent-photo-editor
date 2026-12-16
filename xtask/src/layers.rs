@@ -42,6 +42,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ipp", Class::Standalone),
     ("raw", Class::Standalone),
     ("affinity", Class::Standalone),
+    // PhotoJanMang 오른쪽 Muse 웹뷰 (Windows WebView2 자식 창).
+    ("muse-webview", Class::Standalone),
     ("adobe-assets", Class::Standalone),
     ("doc", Class::Layer(1)),
     ("ops", Class::Layer(2)),

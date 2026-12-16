@@ -3,14 +3,16 @@
 //! 켜도 큐 창에 지난 작업이 복원 표시된다. 야간 배치를 맡겨놓고 자는 흐름에서
 //! 앱이 죽거나 재시작해도 지시 내용과 결과가 사라지지 않는 것이 목표다.
 //!
-//! 기록 시점: 작업 생성([`create`]), 브리지 작업 id 확보, 결과 PNG 저장,
+//! 기록 시점: 작업 생성([`create`]), 결과 PNG 저장,
 //! 종료 상태 전이([`finish_engine_job`], [`claim_inline`]). 모든 `job.json`
 //! 쓰기는 임시 파일 후 rename 하는 원자적 쓰기다.
 //!
 //! 복원: [`list`]가 폴더를 읽어 돌려준다. 다른 세션이 남긴 대기/실행 중
 //! 작업은 거짓으로 "실행 중"으로 남지 않도록 "interrupted"(중단됨)로 바꿔
 //! 기록한다. 브리지에 상태를 다시 조회해 이어받는 것은 아직 하지 않는다.
-//! 종료된 작업은 7일이 지나면 [`list`]가 지우고, 그 전에는 큐 창에서
+//! tela 전환 전(ComfyUI/브리지 시절) 작업의 실패·취소·중단은 보관 처리해
+//! 큐 창에서 숨긴다(폴더·결과 파일은 남긴다). 종료된 작업은 결과 파일이
+//! 없을 때만 7일이 지나면 [`list`]가 지우고, 그 전에는 큐 창에서
 //! 사용자가 지울 수 있다([`remove`], [`clear_finished`]).
 //!
 //! 저장 위치는 데스크톱 앱의 설정 폴더 규칙(`apps/photocraft/src/app_dirs.rs`)을
@@ -57,8 +59,12 @@ pub struct PersistedAiJob {
     /// `queued` | `running` | `done` | `failed` | `cancelled` | `interrupted`.
     pub state: String,
     pub error: Option<String>,
-    /// 브리지(ComfyUI 호환) 쪽 작업 id.
+    /// 옛 브리지(ComfyUI 호환) 쪽 작업 id. tela 전환 전 기록에만 있다.
     pub bridge_job_id: Option<String>,
+    /// 생성 백엔드. tela 전환 뒤 작업은 "tela"로 기록되고, 옛 기록은 없다.
+    pub backend: Option<String>,
+    /// 보관 처리된 옛 작업. 폴더와 결과 파일은 남기고 큐 창에서만 숨긴다.
+    pub archived: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
 }
@@ -84,6 +90,8 @@ impl Default for PersistedAiJob {
             state: "queued".into(),
             error: None,
             bridge_job_id: None,
+            backend: None,
+            archived: false,
             created_at_ms: 0,
             updated_at_ms: 0,
         }
@@ -94,6 +102,19 @@ impl PersistedAiJob {
     /// 더 이상 상태가 바뀌지 않는 종료 상태인가.
     pub fn is_terminal(&self) -> bool {
         matches!(self.state.as_str(), "done" | "failed" | "cancelled" | "interrupted")
+    }
+
+    /// tela 전환 전(ComfyUI/브리지 시절) 작업인가. 새 작업은 backend가
+    /// "tela"로 기록되므로, 표시가 없고 옛 백엔드 흔적이 있으면 옛 작업이다.
+    pub fn is_legacy(&self) -> bool {
+        if self.backend.as_deref() == Some("tela") {
+            return false;
+        }
+        if self.bridge_job_id.is_some() {
+            return true;
+        }
+        let error = self.error.as_deref().unwrap_or_default();
+        error.contains("ComfyUI") || error.contains("8188") || error.contains("브리지")
     }
 }
 
@@ -285,6 +306,7 @@ pub fn create(new: NewAiJob) -> Option<String> {
         document_path: new.document_path,
         document_id: new.document_id,
         bounds: new.bounds,
+        backend: Some("tela".into()),
         created_at_ms: created,
         updated_at_ms: created,
         ..Default::default()
@@ -332,11 +354,6 @@ pub fn finish_engine_job(engine_job_id: u64, state: &str, error: Option<&str>) {
         job.state = state.into();
         job.error = error.map(str::to_owned);
     });
-}
-
-/// 브리지 쪽 작업 id를 기록한다 (나중에 브리지 재조회를 붙일 자리).
-pub fn set_bridge_job_id(id: &str, bridge_job_id: &str) {
-    update(id, |job| job.bridge_job_id = Some(bridge_job_id.to_owned()));
 }
 
 /// 입력 크롭 PNG를 작업 폴더에 남긴다.
@@ -388,7 +405,7 @@ fn list_in(root: &std::path::Path, now: u64) -> Vec<PersistedAiJob> {
     for entry in entries.flatten() {
         let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
         let Some(mut job) = read_job(root, &id) else { continue };
-        if job.is_terminal() && now.saturating_sub(job.updated_at_ms) > RETENTION_MS {
+        if job.is_terminal() && job.result_file.is_none() && now.saturating_sub(job.updated_at_ms) > RETENTION_MS {
             if let Some(dir) = job_dir(root, &id) {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -400,7 +417,16 @@ fn list_in(root: &std::path::Path, now: u64) -> Vec<PersistedAiJob> {
             job.updated_at_ms = now;
             let _ = write_job(root, &job);
         }
-        jobs.push(job);
+        // tela 전환 전 작업의 실패·취소·중단은 현재 실패처럼 보이지 않게
+        // 보관 처리한다. 폴더와 결과 파일은 지우지 않고 큐 창에서만 숨긴다.
+        // 완료된 옛 작업은 결과 기록이라 그대로 보여준다.
+        if !job.archived && job.state != "done" && job.session_id != session_id() && job.is_legacy() {
+            job.archived = true;
+            let _ = write_job(root, &job);
+        }
+        if !job.archived {
+            jobs.push(job);
+        }
     }
     jobs.sort_by_key(|job| (job.created_at_ms, job.id.clone()));
     jobs
@@ -496,6 +522,45 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].id, "200-1-1");
         assert!(!root.join("100-1-0").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_failed_jobs_are_archived_not_shown_as_current_failures() {
+        let root = temp_root("legacy");
+        // 옛 ComfyUI 실패 (스크린샷의 오류 그대로)
+        let mut old = PersistedAiJob {
+            id: "100-1-0".into(),
+            session_id: "other-session".into(),
+            prompt: "붉은계열 선글라스, 테는 검은색이다".into(),
+            state: "failed".into(),
+            error: Some("invalid parameters for 'edit.aiFill': Local ComfyUI: io: 연결 거부 (os error 10061)".into()),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            ..Default::default()
+        };
+        write_job(&root, &old).unwrap();
+        // 옛 완료 작업은 결과 기록이라 남는다
+        old.id = "200-1-1".into();
+        old.state = "done".into();
+        old.error = None;
+        old.result_file = Some("result.png".into());
+        write_job(&root, &old).unwrap();
+        // 새 tela 실패는 그대로 보인다
+        old.id = "300-1-2".into();
+        old.state = "failed".into();
+        old.error = Some("tela 오류".into());
+        old.result_file = None;
+        old.backend = Some("tela".into());
+        write_job(&root, &old).unwrap();
+
+        let jobs = list_in(&root, 400);
+        let ids: Vec<_> = jobs.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(ids, ["200-1-1", "300-1-2"], "옛 실패만 숨겨야 한다");
+        // 보관 처리만 하고 폴더는 지우지 않는다
+        let archived = read_job(&root, "100-1-0").unwrap();
+        assert!(archived.archived);
+        assert!(root.join("100-1-0/job.json").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

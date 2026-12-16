@@ -68,6 +68,50 @@ fn slow_job(app: &mut PhotocraftApp, gate: &Arc<AtomicBool>) -> JobId {
     }
 }
 
+/// Esc는 메뉴·다이얼로그만 닫고, 도는 AI 지시 작업은 취소하지 않는다.
+/// 취소는 큐 패널 취소 버튼(`jobs_ui::cancel`)으로만 된다.
+#[test]
+fn escape_does_not_cancel_a_running_ai_job() {
+    let mut h = app_harness();
+    let gate = Arc::new(AtomicBool::new(false));
+    let job = {
+        let gate = gate.clone();
+        let r = h
+            .state_mut()
+            .session
+            .start_job(
+                "edit.aiFill",
+                json!({}),
+                "AI 지시: 테스트",
+                true,
+                move |ctx| {
+                    ctx.progress(0.4, "tela가 생성 중");
+                    while !gate.load(Ordering::Relaxed) {
+                        ctx.check()?;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                },
+                |s, ()| {
+                    s.edit("AI 지시", |_, _| Ok(()))?;
+                    Ok(json!({ "ai": true }))
+                },
+            )
+            .unwrap();
+        match r {
+            Started::Job(id) => id,
+            Started::Done(v) => panic!("ran inline: {v}"),
+        }
+    };
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(h.state().session.job(job).is_some(), "Esc 뒤에도 AI 작업이 계속 돌아야 한다");
+    // 큐 패널 취소 버튼 경로로는 취소된다.
+    crate::jobs_ui::cancel(h.state_mut(), job);
+    step_until(&mut h, |a| a.session.job(job).is_none());
+}
+
 /// Step frames for `ms` of wall time; returns (frames, slowest frame in ms).
 fn frames_for(h: &mut Harness<'_, Box<PhotocraftApp>>, ms: u64) -> (u64, f64) {
     frames_for_at_least(h, ms, 0)

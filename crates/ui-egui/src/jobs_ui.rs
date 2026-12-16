@@ -601,7 +601,10 @@ pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     // Once per frame: Escape is taken from the frame's input, so a second pass finds none. While the Batch question is
     // open Escape is its prompt's (it answers Stop), so it is left in the input.
+    // AI 지시 작업은 예외다: 메뉴·다이얼로그를 닫으려고 누른 Esc가 큐에서 도는
+    // 작업을 취소하면 안 된다. 취소는 큐 패널의 취소 버튼으로만 한다.
     if let Some(job) = job_in_view(app)
+        && job.command != "edit.aiFill"
         && !craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|r| r.stop.text)
         && !(job.command == "file.automate.batch" && app.session.batch_interrupt_waiting(job.id))
         && crate::window_keys::take_escape(ctx)
@@ -654,7 +657,8 @@ pub fn job_in_view(app: &PhotocraftApp) -> Option<JobInfo> {
     app.session.active_job().or_else(|| app.session.jobs().pop())
 }
 
-/// Cancel job `id` (the status bar's ×, the dialog's Cancel, Esc, closing an opening tab).
+/// Cancel job `id` (the status bar's ×, the dialog's Cancel, Esc, closing an opening tab;
+/// AI jobs only from the queue panel's Cancel button).
 pub fn cancel(app: &mut PhotocraftApp, id: JobId) -> bool {
     try_cancel(app, id).is_ok()
 }

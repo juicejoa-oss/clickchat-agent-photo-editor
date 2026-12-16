@@ -12,6 +12,8 @@ use super::{PhotocraftApp, brand};
 /// window's title bar and the caption buttons take its ends; with the system's frame it shows the content and no title.
 pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let title = title_text(app);
+    let has_doc = app.session.active().is_some();
+    let ai_clicked = std::cell::Cell::new(false);
     let out = TitleBar::new().show_titled(
         ui,
         Title::new(title),
@@ -23,6 +25,11 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
         },
         |ui, _| {
+            // AI 지시 진입점은 막대바 상태와 무관하게 항상 보인다. 누르면
+            // 숨겨진 막대바도 다시 켜고, 선택이 없으면 전체 문서 대상으로 연다.
+            if ui.add_enabled(has_doc, egui::Button::new(crate::i18n::t2("✨ AI instruction", "✨ AI 지시")).small()).clicked() {
+                ai_clicked.set(true);
+            }
             // 위쪽 아이콘: 미니패널 전환, 오른쪽 Muse 패널 토글.
             if ui.small_button(crate::i18n::t2("🗔 Mini", "🗔 미니패널")).clicked() {
                 crate::mini_panel::toggle(ui.ctx());
@@ -33,6 +40,14 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
         },
     );
+    if ai_clicked.get() {
+        app.ui.panels.context_task_bar = true;
+        let has_selection =
+            app.session.active().is_some_and(|st| st.doc.selection.as_ref().is_some_and(|mask| !mask.content_bounds().intersect(&st.doc.bounds()).is_empty()));
+        if let Err(e) = crate::menus::invoke(app, ui.ctx(), "edit.aiFill", serde_json::json!({"wholeDocument": !has_selection})) {
+            crate::notices::error(app, e);
+        }
+    }
     // The bar never closes the window: File › Exit asks about unsaved work first.
     if out.close_requested {
         let _ = crate::menus::invoke(app, ui.ctx(), "file.exit", serde_json::json!({}));

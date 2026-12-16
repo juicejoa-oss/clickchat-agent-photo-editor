@@ -631,7 +631,14 @@ fn ai_fill_rows(app: &PhotocraftApp, params: &mut Vec<Param>) {
                 *param = Param::new("prompt", Label::from(crate::i18n::t2("Instruction", "지시")), ParamKind::text("")).not_remembered();
             }
             "softness" => {
+                // 기본값 0 결정이 옛 저장값(8)에 덮이지 않게 기억하지 않는다.
                 param.label = Label::from(crate::i18n::t2("Feather edge", "경계 부드럽게"));
+                *param = param.clone().not_remembered();
+            }
+            "wholeDocument" => {
+                // 선택 유무에 따라 열릴 때마다 정해지므로 기억하지 않는다.
+                param.label = Label::from(crate::i18n::t2("Whole document", "전체 문서"));
+                *param = param.clone().not_remembered();
             }
             _ => {}
         }
@@ -807,6 +814,14 @@ pub(crate) fn fields(app: &PhotocraftApp, command: &str, params: &[Param]) -> Di
 /// Command-specific open defaults (ruler straighten, warp from layer, …), as JSON by parameter key.
 fn command_defaults(app: &PhotocraftApp, command: &str, params: &[Param]) -> Map<String, Value> {
     let mut map = Map::new();
+    if command == "edit.aiFill" {
+        // 경계 부드럽게는 항상 0으로 열고, 선택 영역이 없으면 전체 문서를 자동 체크한다.
+        map.insert("softness".into(), json!(0));
+        let has_selection = app.session.active().is_some_and(|st| {
+            st.doc.selection.as_ref().is_some_and(|mask| !mask.content_bounds().intersect(&st.doc.bounds()).is_empty())
+        });
+        map.insert("wholeDocument".into(), json!(!has_selection));
+    }
     if command == "image.rotation.arbitrary" {
         straighten_defaults(app, &mut map);
         // #14465: the reference dialog offers no interpolation choice, and the dialog has no row
@@ -1891,11 +1906,6 @@ pub(super) fn finish(
     let held_flatten = (cmd == CONVERT_PROFILE && result.fields.bool(CONVERT_FLATTEN_ENABLED) == Some(false))
         .then(|| app.session.prefs().dialogs.get(CONVERT_PROFILE).and_then(|memory| memory.get("flatten")).cloned());
     let outcome = crate::actions::run_step_dialog(app, result.id, &cmd, params.clone());
-    #[cfg(not(target_arch = "wasm32"))]
-    if outcome.is_ok() && (cmd == "edit.aiFill" || cmd == "edit.aiExpand") {
-        // AI 지시 등록 시 브리지가 꺼져 있으면 자동 시작한다.
-        crate::bridge_status::ensure_started();
-    }
     #[cfg(not(target_arch = "wasm32"))]
     if outcome.is_ok() && cmd == "edit.aiFill" {
         app.session.edit_prefs(|prefs| {

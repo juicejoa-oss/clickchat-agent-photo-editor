@@ -1,0 +1,15 @@
+[package]
+name = "photocraft-muse-webview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PhotoJanMang right-panel Muse webview (Windows WebView2 child window via wry)"
+
+# 이 크레이트만 unsafe를 허용한다: 부모 HWND로 WindowHandle을 빌리는
+# 한 곳뿐이며, 나머지 워크스페이스의 forbid는 그대로다.
+[lints.rust]
+unsafe_code = "allow"
+
+[target.'cfg(windows)'.dependencies]
+wry = "0.48"
+raw-window-handle = "0.6"
