@@ -11,11 +11,15 @@ R10 talks to http://127.0.0.1:8188 with a small surface:
   POST /api/jobs/<id>/cancel, POST /queue {"delete": [id]}
 
 This bridge parses the graph, extracts the instruction prompt and the
-uploaded images, and hands the job to a backend. The editor sends a
-context image (the selection plus a 2-3x surround) as the input, an
-optional reference image (node "30", wired as "reference_image"), and
-an optional mask image (node "31", wired as "mask_image", uploaded as
-photocraft-mask-<seed>.png; white = the area to change):
+uploaded images, and hands the job to a backend. For AI instructions the
+editor sends the WHOLE photo as the input (scaled so the long side is at
+most 2048, or 1024 in fast mode -- never cropped), an optional reference
+image (node "30", wired as "reference_image"), a mask image (node "31",
+wired as "mask_image", uploaded as photocraft-mask-<seed>.png; white =
+the only area that may change), and job context (node "32",
+MuseJobMeta: document size, input size/scale, selection bounds in both
+document and input coordinates), which lands in request.json as
+"context":
 
   MUSE_BRIDGE_BACKEND=echo    return the input image unchanged (plumbing test)
   MUSE_BRIDGE_BACKEND=folder  write jobs/<id>/request.json + input.png
@@ -31,7 +35,10 @@ R10 rejects anything else and composites it into the selection itself.
 Agents can fetch job images over GET /muse/jobs/<id>/input.png,
 .../reference.png and .../mask.png.
 
-Chat panel (ClickChat Agent Photo Editor 오른쪽 네이티브 패널) protocol:
+Chat endpoints (legacy; the editor chat panel was removed in v0.1.12-dev
+-- the user instructs the agent in their main chat with it, and the agent
+then checks this queue; there is no polling. The endpoints stay for
+compatibility but no editor UI reaches them):
   GET  /muse/ping           -> {"ok": true, "service": "muse-bridge", "chat": true}
   POST /muse/chat           {"message": str, "context": {...}} -> {"id", "state": "pending"}
   GET  /muse/chat/<id>      -> {"id", "state": pending|done, "reply": str|null}
@@ -41,7 +48,8 @@ Chat panel (ClickChat Agent Photo Editor 오른쪽 네이티브 패널) protocol
 Chat requests live in chat/<id>/request.json; the reply lands in
 chat/<id>/reply.txt. With backend=echo the bridge answers immediately.
 
-Connected agent (which agent is serving the queue; shown in the panel):
+Connected agent (which agent is serving the queue; shown in the
+editor's bridge status chip):
   POST /muse/agent/register    {"name": str, "kind": str?} -> {"ok", "agent"}
                                Registering replaces any previous agent,
                                which is how the user switches agents.
@@ -174,7 +182,7 @@ def agent_touch(name):
 #   ComfyUI endpoints (editor)  -> loopback only
 #   /muse/* endpoints           -> loopback or Tailscale CGNAT/ULA,
 #                                  plus X-Muse-Token when a token is set
-# The editor's chat panel posts to /muse/chat from loopback, so it passes.
+# The editor posts from loopback, so it passes.
 TAILNETS = [ipaddress.ip_network("100.64.0.0/10"),
             ipaddress.ip_network("fd7a:115c:a1e0::/48")]
 
@@ -212,8 +220,9 @@ FAKE_UNETS = ["qwen-image-edit-2511-muse-bridge.gguf",
 
 
 def extract(graph):
-    """Pull (prompt, {"input": name|None, "reference": ..., "mask": ...})
-    out of a ComfyUI graph.
+    """Pull (prompt, {"input": name|None, "reference": ..., "mask": ...},
+    context|None) out of a ComfyUI graph. Context comes from the
+    MuseJobMeta node ("32") the editor adds for whole-photo jobs.
 
     Roles are resolved, in order of confidence, from:
       1. wiring keys on any node: "mask_image" / "reference_image" /
@@ -226,6 +235,7 @@ def extract(graph):
          first image = input, second = reference, no mask at all)
     """
     prompt = ""
+    context = None
     load_images = {}   # node id (str) -> uploaded filename, in graph order
     for node_id, node in graph.items():
         if not isinstance(node, dict):
@@ -236,6 +246,8 @@ def extract(graph):
         if node.get("class_type") in ("LoadImage", "LoadImageMask") \
                 and isinstance(inputs.get("image"), str):
             load_images[str(node_id)] = inputs["image"]
+        if node.get("class_type") == "MuseJobMeta" and isinstance(inputs, dict):
+            context = inputs
         for key in ("prompt", "text", "instruction"):
             val = inputs.get(key)
             if isinstance(val, str) and val.strip() and len(val) > len(prompt):
@@ -290,25 +302,38 @@ def extract(graph):
                 claim(role, node_id)
                 break
 
-    return prompt, roles
+    return prompt, roles, context
 
 
 def run_job(job_id, graph):
-    prompt, roles = extract(graph)
+    prompt, roles, context = extract(graph)
     job_dir = JOBS / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     input_png = UPLOADS / roles["input"] if roles["input"] else None
     reference_png = UPLOADS / roles["reference"] if roles["reference"] else None
     mask_png = UPLOADS / roles["mask"] if roles["mask"] else None
-    if mask_png:
-        note = ("input.png is the context image: the selection plus the "
-                "surrounding area. Look at the whole context (lighting, "
-                "color, composition) and edit following the prompt, but "
-                "change only inside the white area of mask.png. Feather "
-                "the boundary when compositing and keep pixels outside "
-                "the mask exactly as the original. The result must have "
-                "exactly the same dimensions as input.png. Write the "
-                "result to result.png in this folder.")
+    if context and context.get("kind") == "whole_photo":
+        note = ("input.png is the WHOLE photo (scaled down if large; see "
+                "context.input.scale), not a crop. mask.png is the same "
+                "size: white is the only area you may change, and "
+                "context.selection_bounds / selection_bounds_in_input "
+                "give that area's coordinates. Use the whole photo as "
+                "context (lighting, color, composition, faces and forms "
+                "outside the mask must not deform), fit the edit inside "
+                "the mask so nothing is cut off at its boundary, and "
+                "keep every pixel outside the mask exactly as the "
+                "original. The editor composites only inside the "
+                "selection as a new layer. The result must have exactly "
+                "the same dimensions as input.png. Write the result to "
+                "result.png in this folder.")
+    elif mask_png:
+        note = ("input.png is the context image. Look at the whole "
+                "context (lighting, color, composition) and edit "
+                "following the prompt, but change only inside the white "
+                "area of mask.png. Keep pixels outside the mask exactly "
+                "as the original. The result must have exactly the same "
+                "dimensions as input.png. Write the result to "
+                "result.png in this folder.")
     else:
         note = ("Edit input.png following the prompt. Keep the exact same "
                 "dimensions. Write the result to result.png in this folder.")
@@ -318,6 +343,7 @@ def run_job(job_id, graph):
         "input": str(input_png) if input_png else None,
         "reference": str(reference_png) if reference_png else None,
         "mask": str(mask_png) if mask_png else None,
+        "context": context,
         "created": time.time(),
         "note": note,
     }
@@ -535,7 +561,7 @@ class Handler(BaseHTTPRequestHandler):
             request = {"id": chat_id, "message": message,
                        "context": payload.get("context") or {},
                        "created": time.time(),
-                       "note": "Answer the user in the editor chat panel. "
+                       "note": "Legacy chat endpoint; the editor has no chat UI. "
                                "POST the reply text to /muse/chat/<id>/reply."}
             (chat_dir / "request.json").write_text(
                 json.dumps(request, ensure_ascii=False, indent=2))
@@ -601,7 +627,7 @@ if __name__ == "__main__":
     except OSError as exc:
         print(f"[bridge] 포트 {PORT}를 열 수 없어요: {exc}", flush=True)
         print("[bridge] ComfyUI가 같은 포트를 쓰고 있으면 먼저 종료하고 "
-              "다시 실행해주세요. (편집기 채팅 패널은 이 브리지에 붙어야 해요)",
+              "다시 실행해주세요. (편집기 AI 작업은 이 브리지에 붙어야 해요)",
               flush=True)
         raise SystemExit(1)
     server.serve_forever()

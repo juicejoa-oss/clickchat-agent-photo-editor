@@ -52,7 +52,7 @@ pub mod icons;
 mod import_data_set_dialog;
 pub mod ai_queue_ui;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod chat_panel;
+pub mod bridge_status;
 pub mod jobs_ui;
 pub(crate) mod last_brush;
 pub mod levels_clipping;

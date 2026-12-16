@@ -26,7 +26,11 @@ impl Model {
 
 /// Muse 브리지용 최소 그래프. 브리지는 LoadImage 노드의 파일명과
 /// 가장 긴 prompt 문자열만 읽으므로 그 둘만 담으면 된다.
-pub fn bridge_graph(image: &str, prompt: &str, reference: Option<&str>, mask: Option<&str>) -> Value {
+/// `meta`가 있으면 노드 "32"(MuseJobMeta)에 작업 맥락(전체 사진 크기,
+/// 선택 영역 좌표, 축소 배율 등)을 담아 브리지가 request.json의
+/// `context`로 옮긴다. ComfyUI 그래프가 아니므로 실제 ComfyUI에는
+/// 보내지 않는다 (브리지 모드 전용).
+pub fn bridge_graph(image: &str, prompt: &str, reference: Option<&str>, mask: Option<&str>, meta: Option<&Value>) -> Value {
     let mut graph = json!({
         "2": {"class_type": "LoadImage", "inputs": {"image": image}},
         "3": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "prompt": prompt, "image": ["2", 0]}},
@@ -39,6 +43,9 @@ pub fn bridge_graph(image: &str, prompt: &str, reference: Option<&str>, mask: Op
     if let Some(mask) = mask {
         graph["31"] = json!({"class_type": "LoadImage", "inputs": {"image": mask}});
         graph["3"]["inputs"]["mask_image"] = json!(["31", 0]);
+    }
+    if let Some(meta) = meta {
+        graph["32"] = json!({"class_type": "MuseJobMeta", "inputs": meta});
     }
     graph
 }
@@ -204,10 +211,12 @@ mod tests {
         })).unwrap();
         assert!(model.lora.is_none());
         assert!(!model.bridge);
-        let graph = bridge_graph("input.png", "Add a pearl necklace", Some("ref.png"), Some("mask.png"));
+        let graph = bridge_graph("input.png", "Add a pearl necklace", Some("ref.png"), Some("mask.png"), Some(&json!({"kind": "whole_photo"})));
         assert_eq!(graph["2"]["inputs"]["image"], "input.png");
         assert_eq!(graph["30"]["inputs"]["image"], "ref.png");
         assert_eq!(graph["31"]["inputs"]["image"], "mask.png");
         assert_eq!(graph["3"]["inputs"]["prompt"], "Add a pearl necklace");
+        assert_eq!(graph["32"]["class_type"], "MuseJobMeta");
+        assert_eq!(graph["32"]["inputs"]["kind"], "whole_photo");
     }
 }

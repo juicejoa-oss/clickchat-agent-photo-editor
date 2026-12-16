@@ -279,9 +279,6 @@ impl PhotocraftApp {
             .body(|ui, cx, app| {
                 // The body runs every pass; the dock's columns and the document area replay while their versions hold.
                 canvas::document_area::each_pass(app, ui.ctx());
-                // 딸각 뮤즈 채팅: 오른쪽 도킹 패널이 캔버스를 밀어내며 열린다.
-                #[cfg(not(target_arch = "wasm32"))]
-                crate::chat_panel::show_body(app, ui);
                 if home {
                     canvas::document_area(app, ui);
                 } else {
@@ -312,7 +309,7 @@ impl PhotocraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::ai_queue_ui::show(self, ui);
         #[cfg(not(target_arch = "wasm32"))]
-        crate::chat_panel::toggle_button(ui);
+        crate::bridge_status::show(ui);
         updates_ui::show(self, &ctx);
         // The Keyboard Shortcuts dialog draws while its session is open.
         prefs_ui::show_shortcuts(self, ui);

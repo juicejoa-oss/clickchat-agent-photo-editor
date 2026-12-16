@@ -460,7 +460,7 @@ impl CanvasTool for Preflight<'_, '_> {
     }
 
     fn key(&mut self, key: &ToolKey, cx: &mut ToolContext<'_>) -> bool {
-        // A raw text edit the app drew itself (the chat panel's input) keeps its keys: arrows
+        // A raw text edit the app drew itself (the AI queue's retry input) keeps its keys: arrows
         // move its caret and Delete edits its text, never the canvas (`shortcuts::raw_text_focused`).
         if crate::shortcuts::raw_text_focused(self.scope.ctx()) {
             return false;

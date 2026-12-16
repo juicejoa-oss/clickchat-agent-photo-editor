@@ -1861,6 +1861,11 @@ pub(super) fn finish(
         .then(|| app.session.prefs().dialogs.get(CONVERT_PROFILE).and_then(|memory| memory.get("flatten")).cloned());
     let outcome = crate::actions::run_step_dialog(app, result.id, &cmd, params.clone());
     #[cfg(not(target_arch = "wasm32"))]
+    if outcome.is_ok() && (cmd == "edit.aiFill" || cmd == "edit.aiExpand") {
+        // AI 지시 등록 시 브리지가 꺼져 있으면 자동 시작한다.
+        crate::bridge_status::ensure_started();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if outcome.is_ok() && cmd == "edit.aiFill" {
         app.session.edit_prefs(|prefs| {
             let remember = |history: &mut Vec<String>, value: &str, limit| {

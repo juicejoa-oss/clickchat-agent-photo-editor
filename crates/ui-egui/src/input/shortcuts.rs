@@ -340,10 +340,10 @@ pub fn clipboard_keys(ctx: &egui::Context, typing: bool, raw: &mut egui::RawInpu
     raw.events = out;
 }
 
-/// Whether an egui text edit the app drew itself (the chat panel's input, the AI queue's retry
+/// Whether an egui text edit the app drew itself (the AI queue's retry
 /// field) has the focus, outside the runtime's typing rule: the runtime keeps a focused framework
 /// field's typing keys from firing commands, but a raw `egui::TextEdit` is not one of its stops,
-/// so its keys reached the keymap as editing shortcuts (Backspace in the chat panel deleted the
+/// so its keys reached the keymap as editing shortcuts (Backspace in a text field deleted the
 /// selected pixels or the layer). While such a field is focused its keys are the field's alone.
 pub(crate) fn raw_text_focused(ctx: &egui::Context) -> bool {
     ctx.text_edit_focused() && !WindowHost::of(ctx).typing()
@@ -382,7 +382,7 @@ pub fn escape_keys(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if crate::screen_picker::busy(app) || crate::jobs_ui::foreground_save(app).is_some() {
         return;
     }
-    // Esc in a raw text edit (the chat panel) leaves the field; it must not also deselect.
+    // Esc in a raw text edit leaves the field; it must not also deselect.
     if raw_text_focused(ctx) {
         return;
     }
