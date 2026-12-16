@@ -43,19 +43,19 @@ jobs:
           rustup show
           cargo --version
 
-      - name: Build (debug, compile check first)
+      - name: Build (release)
         env:
           PHOTOCRAFT_BUILD_SHA: ${{ github.sha }}
         run: |
           $env:PHOTOCRAFT_BUILD_DATE = Get-Date -Format yyyy-MM-dd
-          cargo build -p photocraft
+          cargo build --release -p photocraft
 
       - name: Name the exe with the ClickChat version
-        run: Copy-Item target/debug/photocraft.exe "ClickChatAgentPhotoEditor-v$env:CLICKCHAT_VERSION.exe"
+        run: Copy-Item target/release/photocraft.exe "ClickChatAgentPhotoEditor-v$env:CLICKCHAT_VERSION.exe"
 
       - name: Upload exe
         uses: actions/upload-artifact@v4
         with:
-          name: clickchat-agent-photo-editor-v${{ env.CLICKCHAT_VERSION }}-windows-debug
+          name: clickchat-agent-photo-editor-v${{ env.CLICKCHAT_VERSION }}-windows
           path: ClickChatAgentPhotoEditor-v${{ env.CLICKCHAT_VERSION }}.exe
           if-no-files-found: error
