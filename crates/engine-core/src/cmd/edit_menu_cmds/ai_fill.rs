@@ -1,6 +1,7 @@
 //! AI 지시: tela(MiniMax-H3-Image 전용) 생성·수정.
-//! 빈 캔버스/전체 문서는 바로 생성하고, 선택 영역 수정은 전체 사진을
-//! 맥락으로 보내 결과는 선택 안쪽만 새 레이어로 합성한다.
+//! 빈 캔버스일 때만 텍스트로 바로 생성하고, 사진이 있는 전체 문서 지시와
+//! 선택 영역 수정은 전체 사진을 맥락으로 보내 편집한다. 선택 영역 결과는
+//! 선택 안쪽만 새 레이어로 합성한다.
 
 use super::{Document, EngineError, Layer, PixelFormat, Rect, Result, Session, Surface, Value, bad, json};
 use base64::Engine as _;
@@ -103,13 +104,16 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
         },
         reference_png: reference.clone(),
     });
+    // 사진이 있는 전체 문서 지시는 편집이다. 텍스트 생성만 하면 사진이
+    // 사라지고 지시문 글자만 그려진 포스터가 나온다. 빈 캔버스일 때만 생성.
+    let blank_canvas = whole_document && is_blank_canvas(&doc);
     crate::jobs::run(
         s,
         &label,
         false,
         move |ctx| {
-            if whole_document {
-                return generate_fill(&doc, &settings, &prompt, ctx, work_persist_id.as_deref());
+            if blank_canvas {
+                return generate_fill(&doc, &settings, &prompt, reference.as_deref(), ctx, work_persist_id.as_deref());
             }
             let selection = doc.selection.as_ref().ok_or_else(|| bad(CMD, "No selection"))?;
             let bounds = selection.content_bounds().intersect(&doc.bounds());
@@ -292,7 +296,7 @@ fn edit_fill(
         crate::ai_queue::save_input_png(persist_id, &encoded);
     }
     let instruction = format!(
-        "Edit <Picture 1>: {prompt}. Keep the same camera angle, framing, pose and composition; do not rotate or move the camera. Keep everything outside the requested change unchanged."
+        "Edit <Picture 1>: {prompt}. Keep the same camera angle, framing, pose and composition; do not rotate or move the camera. Keep everything outside the requested change unchanged. The instruction itself is not text to draw: do not render the instruction words, captions, labels or any new text in the image unless the instruction explicitly asks to add text."
     );
     let generated = crate::ai_backend::generate(settings, &crate::ai_backend::GenerateRequest {
         prompt: &instruction, image_png: Some(&encoded), reference_png: reference,
@@ -333,12 +337,46 @@ fn edit_fill(
     Ok((patch, pixels))
 }
 
-/// 빈 캔버스/전체 문서 생성: MiniMax H3 Image(tela)로 바로
-/// 생성해 문서 전체 크기 레이어로 얹는다. 선택 영역이 없어도 된다.
+/// 빈 캔버스 판정: 보이는 내용이 없거나(전부 투명) 한 가지 색으로만
+/// 채워진 캔버스(새 문서의 흰 배경 등). 사진은 균일하지 않으므로 편집으로 간다.
+fn is_blank_canvas(doc: &Document) -> bool {
+    let rect = doc.bounds();
+    let (dw, dh) = (rect.width(), rect.height());
+    if dw <= 0 || dh <= 0 {
+        return true;
+    }
+    let step_x = (dw / 512).max(1);
+    let step_y = (dh / 512).max(1);
+    let mut first: Option<[f32; 4]> = None;
+    let mut y = rect.y0;
+    while y < rect.y1 {
+        let band = Rect { x0: rect.x0, y0: y, x1: rect.x1, y1: (y + step_y).min(rect.y1) };
+        let image = photocraft_compose::render(doc, band);
+        if image.px.len() != dw as usize * band.height() as usize {
+            return false;
+        }
+        let mut x = 0usize;
+        while x < dw as usize {
+            let px = image.px[x];
+            match first {
+                None => first = Some(px),
+                Some(f) if px.iter().zip(f).any(|(a, b)| (a - b).abs() > 1.0 / 255.0) => return false,
+                _ => {}
+            }
+            x += step_x as usize;
+        }
+        y += step_y;
+    }
+    true
+}
+
+/// 빈 캔버스 생성: MiniMax H3 Image(tela)로 바로 생성해 문서 전체
+/// 크기 레이어로 얹는다. 사진이 있는 문서는 여기로 오지 않는다.
 fn generate_fill(
     doc: &Document,
     settings: &crate::ai_settings::AiSettings,
     prompt: &str,
+    reference: Option<&[u8]>,
     ctx: &crate::jobs::JobCtx,
     persist_id: Option<&str>,
 ) -> Result<(Rect, Vec<f32>)> {
@@ -354,7 +392,7 @@ fn generate_fill(
     let seed = if settings.seed != 0 { settings.seed } else { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64 };
     ctx.progress(0.15, "tela가 생성 중");
     let generated = crate::ai_backend::generate(settings, &crate::ai_backend::GenerateRequest {
-        prompt, image_png: None, reference_png: None,
+        prompt, image_png: None, reference_png: reference,
         width, height, seed, lora: &settings.minimax_lora, lora_strength: settings.minimax_lora_strength,
     }).map_err(|e| bad(CMD, e))?;
     let decoder = png::Decoder::new(std::io::Cursor::new(generated));
@@ -409,6 +447,29 @@ mod tests {
         assert_eq!((sw, sh), (2048, 1365));
         assert!(width >= sw && height >= sh && width % 32 == 0 && height % 32 == 0);
         assert!((scale - 2048.0 / 6000.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn blank_canvas_generates_but_a_photo_edits() {
+        use photocraft_color::{ColorMode, SampleType};
+        use photocraft_geom::Size;
+        // 빈 문서(레이어 없음)와 흰 배경만 있는 문서는 생성 경로다.
+        let mut doc = Document::new("blank", Size::new(64, 64), ColorMode::Rgb, SampleType::U8);
+        assert!(is_blank_canvas(&doc));
+        let mut layer = Layer::raster("Background", PixelFormat::RGBA8);
+        layer.surface_mut().unwrap().write_region(doc.bounds(), &vec![1.0; 64 * 64 * 4]);
+        doc.insert_above(None, layer);
+        assert!(is_blank_canvas(&doc), "흰 배경만 있으면 빈 캔버스");
+        // 사진처럼 색이 섞이면 전체 문서 지시도 편집 경로로 가야 한다.
+        let mut layer = Layer::raster("Photo", PixelFormat::RGBA8);
+        let mut px = vec![0.0; 64 * 64 * 4];
+        for (i, p) in px.chunks_exact_mut(4).enumerate() {
+            p[0] = (i % 64) as f32 / 63.0;
+            p[3] = 1.0;
+        }
+        layer.surface_mut().unwrap().write_region(doc.bounds(), &px);
+        doc.insert_above(None, layer);
+        assert!(!is_blank_canvas(&doc), "사진이 있으면 편집 경로");
     }
 
     #[test]
