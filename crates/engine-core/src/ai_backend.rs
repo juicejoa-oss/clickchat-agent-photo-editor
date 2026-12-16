@@ -57,19 +57,21 @@ pub fn generate(settings: &AiSettings, request: &GenerateRequest<'_>) -> Result<
         .build()
         .into();
     let url = format!("http://127.0.0.1:{}/v1/images/{endpoint}", settings.tela_port);
-    let mut response = agent
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .config()
-        .http_status_as_error(false)
-        .build()
-        .send(body.to_string())
-        .map_err(|e| {
-            format!(
-                "tela 서버(127.0.0.1:{})에 연결하지 못했어요: {e}. 에이전트에게 tela와 MiniMax 모델 설치·실행을 요청하세요.",
-                settings.tela_port
-            )
-        })?;
+    let send = |agent: &ureq::Agent| {
+        agent.post(&url).header("Content-Type", "application/json").config()
+            .http_status_as_error(false).build().send(body.to_string())
+    };
+    let mut response = match send(&agent) {
+        Ok(response) => response,
+        Err(first) => {
+            // tela가 안 떠 있으면 창 없이(CREATE_NO_WINDOW) 직접 띄우고
+            // 준비될 때까지 기다린 뒤 한 번 다시 시도한다.
+            ensure_tela_running(settings).map_err(|e| {
+                format!("tela 서버(127.0.0.1:{})에 연결하지 못했어요: {first}. 자동 실행도 실패했어요: {e}", settings.tela_port)
+            })?;
+            send(&agent).map_err(|e| format!("tela 서버에 연결하지 못했어요: {e}"))?
+        }
+    };
     let status = response.status().as_u16();
     let bytes = response
         .body_mut()
@@ -89,4 +91,48 @@ pub fn generate(settings: &AiSettings, request: &GenerateRequest<'_>) -> Result<
     base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| format!("tela 결과 디코딩 실패: {e}"))
+}
+
+/// tela serve를 콘솔 창 없이 띄운다. 사용자 화면에 CMD 창이 뜨면 안 된다.
+fn ensure_tela_running(settings: &AiSettings) -> Result<(), String> {
+    let tela = settings.resolved_tela_path();
+    if tela.is_empty() {
+        return Err("기존 tela 설치를 찾지 못했어요. 에이전트에게 설치를 요청하세요.".into());
+    }
+    let models = settings.resolved_models_dir();
+    let mut command = std::process::Command::new(&tela);
+    command.args(["serve", "--listen", &format!("127.0.0.1:{}", settings.tela_port)]);
+    if !models.is_empty() {
+        let checkpoint = std::path::Path::new(&models).join("diffusion_models").join(settings.resolved_model_file());
+        let vae = std::path::Path::new(&models).join("vae").join(&settings.image_vae);
+        command.arg("--models").arg(&models).arg("--checkpoint").arg(checkpoint);
+        if vae.exists() {
+            command.arg("--image-vae").arg(vae);
+        }
+    }
+    command.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.spawn().map_err(|e| e.to_string())?;
+    // 모델 로딩에 수 분 걸릴 수 있다 (실측 약 225초).
+    let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None)
+        .timeout_global(Some(Duration::from_secs(5))).build().into();
+    let health = format!("http://127.0.0.1:{}/health", settings.tela_port);
+    for _ in 0..72 {
+        std::thread::sleep(Duration::from_secs(5));
+        if let Ok(mut response) = agent.get(&health).call() {
+            if let Ok(text) = response.body_mut().read_to_string() {
+                if text.contains("\"ready\":true") {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err("tela가 시간 안에 준비되지 않았어요".into())
 }
