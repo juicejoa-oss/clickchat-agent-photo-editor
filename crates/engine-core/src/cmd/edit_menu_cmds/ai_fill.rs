@@ -291,15 +291,26 @@ fn edit_fill(
     ctx.progress(0.15, "tela가 생성 중");
     let seed = if settings.seed != 0 { settings.seed } else { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64 };
     let encoded = encode_rgba(width as u32, height as u32, &rgba)?;
-    let _ = &mask_rgba;
+    // 선택 영역 수정은 마스크를 함께 보내 canvas inpainting으로 간다.
+    // 마스크 없이 보내면 reference edit라 짧은 지시가 원본 복사로 무너진다
+    // (tela 공식 i2i 문서). 전체 문서 지시는 마스크 없이 결과 묘사로 간다.
+    let mask_png = if whole_document { None } else { Some(encode_rgba(width as u32, height as u32, &mask_rgba)?) };
     if let Some(persist_id) = persist_id {
         crate::ai_queue::save_input_png(persist_id, &encoded);
     }
-    let instruction = format!(
-        "Edit <Picture 1>: {prompt}. Keep the same camera angle, framing, pose and composition; do not rotate or move the camera. Keep everything outside the requested change unchanged. The instruction itself is not text to draw: do not render the instruction words, captions, labels or any new text in the image unless the instruction explicitly asks to add text."
-    );
+    // 공식 프롬프트 규칙: 영어로, 최종 결과 장면을 묘사하고, 지시문 자체를
+    // 글자로 그리지 않는다. 사용자 지시는 그 안에 그대로 넣는다.
+    let instruction = if whole_document {
+        format!(
+            "The same photograph as <Picture 1>, identical framing, pose, lighting and background, with this change applied: {prompt}. Photorealistic detail, natural skin texture, seamless blending. No text, captions or labels in the image unless the change explicitly asks for text."
+        )
+    } else {
+        format!(
+            "{prompt}. Photorealistic detail matching the surrounding light, colors and texture of the original photograph, seamless edges, natural skin texture. No text, captions or labels."
+        )
+    };
     let generated = crate::ai_backend::generate(settings, &crate::ai_backend::GenerateRequest {
-        prompt: &instruction, image_png: Some(&encoded), reference_png: reference,
+        prompt: &instruction, image_png: Some(&encoded), mask_png: mask_png.as_deref(), reference_png: reference,
         width, height, seed, lora: &settings.minimax_lora, lora_strength: settings.minimax_lora_strength,
     }).map_err(|e| bad(CMD, e))?;
     let decoder = png::Decoder::new(std::io::Cursor::new(generated));
@@ -321,6 +332,28 @@ fn edit_fill(
         ctx.check()?;
         let raw: Vec<f32> = bytes.chunks_exact(stride).map(|p| f32::from(p[channel]) / 255.0).collect();
         *plane = if softness > 0.0 { gaussian_blur(&raw, out_w, out_h, softness as f32 * scale) } else { raw };
+    }
+    // 변화 없는 결과를 성공으로 처리하지 않는다: 마스크 안쪽(전체 문서면
+    // 전체)이 입력과 사실상 같으면 실패로 돌려 지시를 바꿔 재시도하게 한다.
+    if out_w == width && out_h == height {
+        let (mut diff_sum, mut changed, mut counted) = (0.0f64, 0u64, 0u64);
+        for i in 0..width * height {
+            if !whole_document && mask_rgba[i * 4] < 128 {
+                continue;
+            }
+            counted += 1;
+            let mut d = 0.0f32;
+            for c in 0..3 {
+                d = d.max((planes[c][i] - f32::from(rgba[i * 4 + c]) / 255.0).abs());
+            }
+            diff_sum += f64::from(d);
+            if d > 8.0 / 255.0 {
+                changed += 1;
+            }
+        }
+        if counted > 0 && diff_sum / counted as f64 <= 1.0 / 255.0 && (changed as f64) < counted as f64 * 0.001 {
+            return Err(bad(CMD, "tela 결과가 원본과 거의 같아 지시가 반영되지 않았어요. 지시를 더 구체적으로 바꿔 다시 시도해 주세요."));
+        }
     }
     let alpha = if whole_document {
         vec![1.0; patch.width() as usize * patch.height() as usize]
@@ -346,7 +379,7 @@ fn is_blank_canvas(doc: &Document) -> bool {
         return true;
     }
     let step_x = (dw / 512).max(1);
-    let step_y = (dh / 512).max(1);
+    let step_y = ((dh / 512).max(1)) as i32;
     let mut first: Option<[f32; 4]> = None;
     let mut y = rect.y0;
     while y < rect.y1 {
@@ -392,7 +425,7 @@ fn generate_fill(
     let seed = if settings.seed != 0 { settings.seed } else { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64 };
     ctx.progress(0.15, "tela가 생성 중");
     let generated = crate::ai_backend::generate(settings, &crate::ai_backend::GenerateRequest {
-        prompt, image_png: None, reference_png: reference,
+        prompt, image_png: None, mask_png: None, reference_png: reference,
         width, height, seed, lora: &settings.minimax_lora, lora_strength: settings.minimax_lora_strength,
     }).map_err(|e| bad(CMD, e))?;
     let decoder = png::Decoder::new(std::io::Cursor::new(generated));
