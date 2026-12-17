@@ -15,6 +15,9 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let has_doc = app.session.active().is_some();
     let mark_clicked = std::cell::Cell::new(false);
     let import_clicked = std::cell::Cell::new(false);
+    // 툴팁은 버튼 왼쪽 아래에 직접 그린다. 기본 툴팁은 오른쪽 웹뷰
+    // 스트립 아래로 들어가 가려진다 (WEBVIEW_SPEC 3장: 위치 제한 우선).
+    let hover_tip: std::cell::RefCell<Option<(egui::Rect, &'static str)>> = std::cell::RefCell::new(None);
     let out = TitleBar::new().show_titled(
         ui,
         Title::new(title),
@@ -24,26 +27,58 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             if app.services.native_menu.is_none() {
                 crate::menus::menu_bar(app, ui);
             }
+            // 지목 체크는 메뉴 바로 옆 왼쪽에 둔다. 오른쪽 끝에 있으면
+            // 웹뷰 스트립과 겹쳐 보여 찾기 어렵다 (실기 지적).
+            let mark = ui.add_enabled(has_doc, egui::Button::new("✓ Mark for Muse"));
+            if mark.hovered() {
+                *hover_tip.borrow_mut() = Some((mark.rect, "Mark the selected area for Muse. Give the instruction in the chat."));
+            }
+            if mark.clicked() {
+                mark_clicked.set(true);
+            }
         },
         |ui, _| {
             // 편집기는 지목만 한다. 지시는 오른쪽 Muse 패널(채팅)로 넣고,
             // 결과는 가져오기 버튼으로 레이어로 받는다. 입력창은 없다.
-            if ui.add_enabled(has_doc, egui::Button::new(crate::i18n::t2("✓ Mark for Muse", "✓ 지목 체크")).small()).clicked() {
-                mark_clicked.set(true);
+            let import = ui.add_enabled(has_doc, egui::Button::new("Import result").small());
+            if import.hovered() {
+                *hover_tip.borrow_mut() = Some((import.rect, "Bring Muse's result in as a new layer. It usually applies automatically."));
             }
-            if ui.add_enabled(has_doc, egui::Button::new(crate::i18n::t2("Import result", "결과 가져오기")).small()).clicked() {
+            if import.clicked() {
                 import_clicked.set(true);
             }
-            // 위쪽 아이콘: 미니패널 전환, 오른쪽 Muse 패널 토글.
-            if ui.small_button(crate::i18n::t2("🗔 Mini", "🗔 미니패널")).clicked() {
+            let mini = ui.small_button("🗔 Mini");
+            if mini.hovered() {
+                *hover_tip.borrow_mut() = Some((mini.rect, "Shrink to the small progress window."));
+            }
+            if mini.clicked() {
                 crate::mini_panel::toggle(ui.ctx());
             }
             let muse_open = crate::muse_panel::is_open(ui.ctx());
-            if ui.selectable_label(muse_open, "Muse").clicked() {
+            let muse = ui.selectable_label(muse_open, "Muse");
+            if muse.hovered() {
+                *hover_tip.borrow_mut() = Some((muse.rect, "Show or hide the Muse chat panel on the right."));
+            }
+            if muse.clicked() {
                 crate::muse_panel::toggle(ui.ctx());
             }
         },
     );
+    if let Some((rect, text)) = hover_tip.borrow().as_ref() {
+        // 버튼 오른쪽 끝을 기준으로 왼쪽 아래에 펼친다 (웹뷰 영역 회피).
+        let width = 240.0_f32;
+        let pos = egui::pos2((rect.right() - width).max(4.0), rect.bottom() + 4.0);
+        egui::Area::new(egui::Id::unique("photojanmang-title-tip"))
+            .fixed_pos(pos)
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(width - 16.0);
+                    ui.label(*text);
+                });
+            });
+    }
     if mark_clicked.get() {
         match crate::menus::invoke(app, ui.ctx(), "edit.markForAgent", serde_json::json!({"agentName": "뮤망이", "panelLanguage": crate::i18n::current().code()})) {
             Ok(_) => {

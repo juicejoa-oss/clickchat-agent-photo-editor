@@ -688,3 +688,18 @@ fn tool_preset_import_is_validated_before_mutation_and_accepts_old_files() {
     let result = s.execute("edit.presets.exportImportPresets", json!({"action":"import", "data":{"format":PRESET_FORMAT, "version":1}})).unwrap();
     assert_eq!(result["tools"], 0);
 }
+
+#[test]
+fn mark_for_agent_accepts_agent_params_and_writes_inbox() {
+    // 교환 폴더는 실행 환경(PHOTOJANMANG_EXCHANGE_DIR)으로 지정한다.
+    let Some(dir) = std::env::var_os("PHOTOJANMANG_EXCHANGE_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = session(8);
+    let out = s.execute("edit.markForAgent", json!({"agentName": "뮤망이", "panelLanguage": "ko"})).unwrap();
+    let path = out["path"].as_str().unwrap();
+    assert!(std::path::Path::new(path).join("job.json").is_file());
+    assert!(std::path::Path::new(path).join("input.png").is_file());
+    assert!(std::path::Path::new(path).join("mask.png").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}

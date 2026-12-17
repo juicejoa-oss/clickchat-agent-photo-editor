@@ -20,6 +20,9 @@ struct PanelState {
     last_visible: bool,
     last_dark: Option<bool>,
     last_import_check: f64,
+    /// 사용자가 드래그로 조절한 스트립 너비 (340~460px). 없으면 28% 기본값.
+    custom_width: Option<f32>,
+    width_loaded: bool,
 }
 
 fn state(ctx: &egui::Context) -> Arc<Mutex<PanelState>> {
@@ -60,10 +63,43 @@ pub fn with_body<R>(ui: &mut egui::Ui, run: impl FnOnce(&mut egui::Ui) -> R) -> 
         return run(ui);
     }
     let full = ui.max_rect();
-    let width = strip_width(ctx.content_rect().width()).min(full.width() * 0.5);
+    // 저장된 너비를 한 번만 읽는다.
+    if let Ok(mut st) = shared.lock()
+        && !st.width_loaded
+    {
+        st.width_loaded = true;
+        st.custom_width = load_width();
+    }
+    let custom = shared.lock().ok().and_then(|st| st.custom_width);
+    let width = custom
+        .map(|w| w.clamp(340.0, 460.0))
+        .unwrap_or_else(|| strip_width(ctx.content_rect().width()))
+        .min(full.width() * 0.5);
     let strip = egui::Rect::from_min_max(egui::pos2(full.right() - width, full.top()), full.max);
     if let Ok(mut st) = shared.lock() {
         st.strip = Some(strip);
+    }
+    // 경계 드래그로 너비 조절 (340~460px, 기억한다).
+    let handle = egui::Rect::from_min_max(
+        egui::pos2(strip.left() - 3.0, full.top()),
+        egui::pos2(strip.left() + 3.0, full.bottom()),
+    );
+    let response = ui.interact(handle, egui::Id::unique("photojanmang-muse-strip-drag"), egui::Sense::drag());
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if response.dragged()
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let new_width = (full.right() - pos.x).clamp(340.0, 460.0);
+        if let Ok(mut st) = shared.lock() {
+            st.custom_width = Some(new_width);
+        }
+    }
+    if response.drag_stopped()
+        && let Some(w) = shared.lock().ok().and_then(|st| st.custom_width)
+    {
+        save_width(w);
     }
     let body = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - width, full.bottom()));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(*ui.layout()));
@@ -81,6 +117,22 @@ pub fn set_parent_hwnd(hwnd: isize) {
 thread_local! {
     /// 내장 웹뷰는 UI 스레드에만 산다 (WebView2 자식 창).
     static WEBVIEW: std::cell::RefCell<Option<photocraft_muse_webview::MuseWebView>> = const { std::cell::RefCell::new(None) };
+}
+
+fn width_file() -> std::path::PathBuf {
+    webview_data_dir().parent().map(|p| p.join("webview-width.txt")).unwrap_or_else(|| std::env::temp_dir().join("photojanmang-webview-width.txt"))
+}
+
+fn load_width() -> Option<f32> {
+    std::fs::read_to_string(width_file()).ok()?.trim().parse::<f32>().ok().map(|w| w.clamp(340.0, 460.0))
+}
+
+fn save_width(width: f32) {
+    let file = width_file();
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(file, format!("{width:.0}"));
 }
 
 fn webview_data_dir() -> std::path::PathBuf {
@@ -153,6 +205,21 @@ pub fn show(ui: &mut egui::Ui, hide: bool) {
         (st.open, st.strip, st.last_rect, st.last_visible, st.last_dark)
     };
     let visible = open && !hide && strip.is_some();
+    // 포커스 규칙 (WEBVIEW_SPEC 4장): 웹뷰가 키보드를 가진 상태에서
+    // 편집기 쪽(스트립 밖)을 클릭하면 키보드를 편집기로 되찾는다.
+    // 안 그러면 Ctrl +/- 같은 편집기 단축키가 채팅창으로 간다 (실기 지적).
+    if visible
+        && let Some(strip) = strip
+        && ctx.input(|i| i.pointer.primary_pressed())
+        && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+        && !strip.contains(pos)
+    {
+        WEBVIEW.with(|cell| {
+            if let Some(view) = cell.borrow().as_ref() {
+                view.focus_parent();
+            }
+        });
+    }
     // 변경 시에만 bounds/visible 적용 (매 프레임 재적용 금지).
     if visible != last_visible || (visible && (strip != last_rect || last_dark != Some(dark))) {
         let error = sync_webview(strip, visible, dark);
@@ -180,6 +247,8 @@ pub fn show(ui: &mut egui::Ui, hide: bool) {
             // 스트립 배경을 편집기 외관에 맞춘다 (웹뷰가 덮기 전 빈틈 방지).
             let bg = if dark { egui::Color32::from_rgb(0x18, 0x18, 0x18) } else { egui::Color32::from_rgb(0xF5, 0xF5, 0xF5) };
             ui.painter().rect_filled(strip, 0.0, bg);
+            // 드래그 경계선 표시.
+            ui.painter().vline(strip.left(), strip.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
         }
     }
 }
