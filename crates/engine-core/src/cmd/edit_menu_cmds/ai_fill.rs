@@ -152,12 +152,29 @@ fn context_size(doc_w: usize, doc_h: usize, max_side: f32) -> (usize, usize, usi
     (sw, sh, sw.max(64).next_multiple_of(32), sh.max(64).next_multiple_of(32), scale)
 }
 
+/// 맥락본을 총 픽셀 수로 제한한다. 에이전트 지목 경로는 큰 사진도
+/// 4MP까지 보내고(스크립트도 최대 4MP로 처리), 안 바뀐 부분은
+/// Snapback + 바뀐 부분만 합성으로 원본 해상도를 지킨다.
+fn context_size_mp(doc_w: usize, doc_h: usize, max_pixels: f64) -> (usize, usize, usize, usize, f32) {
+    let scale = (max_pixels / (doc_w as f64 * doc_h as f64)).sqrt().min(1.0);
+    let sw = ((doc_w as f64 * scale).round() as usize).max(1);
+    let sh = ((doc_h as f64 * scale).round() as usize).max(1);
+    (sw, sh, sw.max(64).next_multiple_of(32), sh.max(64).next_multiple_of(32), scale as f32)
+}
+
 /// 에이전트 결과(전체 사진 맥락본 크기)를 선택 영역 패치로 합성한다.
 /// 알파는 원래 선택 커버리지 그대로라 선택/마스크 바깥 픽셀은 투명하게
 /// 남아 원본이 그대로 보인다 (경계 밖으로 페더링이 번지지 않는다).
 /// `planes`는 채널별 평면(각 `width * height`), 샘플링은 문서 좌표를
 /// 맥락본 좌표로 매핑한다.
 fn composite_patch(planes: &[Vec<f32>; 3], width: usize, sw: usize, sh: usize, doc_rect: Rect, patch: Rect, alpha: &[f32]) -> Vec<f32> {
+    composite_patch_in(planes, width, sw, sh, doc_rect, patch, alpha)
+}
+
+/// 결과 이미지가 문서 전체가 아니라 `src_rect`(문서 좌표)에 대응할 때의 합성.
+/// 아웃페인팅 결과는 넓어진 캔버스 전체가 결과라 src_rect가 문서보다 크다.
+fn composite_patch_in(planes: &[Vec<f32>; 3], width: usize, sw: usize, sh: usize, src_rect: Rect, patch: Rect, alpha: &[f32]) -> Vec<f32> {
+    let doc_rect = src_rect;
     let (dw, dh) = (doc_rect.width() as f32, doc_rect.height() as f32);
     let (pw, ph) = (patch.width() as usize, patch.height() as usize);
     let sample = |plane: &[f32], doc_x: i32, doc_y: i32| {
@@ -486,8 +503,9 @@ fn network_error(error: impl std::fmt::Display) -> EngineError {
 // 사용자는 영역을 클릭해 지목·체크만 한다. 지시 입력창·AI 설정은 편집기에
 // 없다. 지목 체크를 누르면 전체 사진 맥락본(input.png)·마스크(mask.png)·
 // job.json이 교환 폴더 inbox에 남고, 에이전트(뮤즈)가 메인 채팅 지시를 받아
-// ComfyUI(Krea 2 생성·MOSS 수정)로 처리해 output/<id>/result.png를 넣으면
-// "결과 가져오기"가 선택 안쪽만 새 레이어로 합성한다.
+// ComfyUI(Krea 2 생성·Ideogram 4.6 수정/아웃페인팅)로 처리해
+// output/<id>/result.png를 넣으면 "결과 가져오기"가 지시 내용 이름의
+// 새 레이어로 합성한다 (바뀐 부분만 얹어 원본 해상도를 지킨다).
 
 fn render_context(doc: &Document, whole_document: bool) -> Result<(Vec<u8>, Vec<u8>, usize, usize)> {
     let doc_rect = doc.bounds();
@@ -495,7 +513,7 @@ fn render_context(doc: &Document, whole_document: bool) -> Result<(Vec<u8>, Vec<
     if dw == 0 || dh == 0 {
         return Err(bad(CMD, "The document is empty"));
     }
-    let (sw, sh, width, height, _scale) = context_size(dw, dh, 2048.0);
+    let (sw, sh, width, height, _scale) = context_size_mp(dw, dh, 4_000_000.0);
     let mut rgba = vec![0u8; width * height * 4];
     let mut mask_rgba = vec![0u8; width * height * 4];
     for pixel in mask_rgba.chunks_exact_mut(4) {
@@ -559,6 +577,48 @@ fn render_context(doc: &Document, whole_document: bool) -> Result<(Vec<u8>, Vec<
     Ok((encode_rgba(width as u32, height as u32, &rgba)?, encode_rgba(width as u32, height as u32, &mask_rgba)?, width, height))
 }
 
+/// 결과 레이어 이름: 스크립트가 넣은 layerName, 없으면 지시 내용에서 만든다.
+fn result_layer_name(meta: &Value) -> String {
+    let raw = ["layerName", "instruction", "prompt"].iter().find_map(|key| meta[*key].as_str().filter(|v| !v.trim().is_empty())).unwrap_or("뮤즈 결과");
+    let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() > 48 { format!("{}…", text.chars().take(47).collect::<String>().trim_end()) } else { text }
+}
+
+/// 원본과 결과의 픽셀 차이 -> 합성 알파. 안 바뀐 부분은 투명해져 원본
+/// 해상도가 그대로 보이고, 바뀐 부분만 결과 레이어에 남는다.
+fn diff_alpha(diff: f32) -> f32 {
+    let (lo, hi) = (18.0 / 255.0, 48.0 / 255.0);
+    let t = ((diff - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn keep_changed_only(pixels: &mut [f32], doc: &Document, patch: Rect) {
+    let (pw, ph) = (patch.width() as usize, patch.height() as usize);
+    let mut y = 0;
+    while y < ph {
+        let rows = (ph - y).min(256);
+        let band = Rect { x0: patch.x0, y0: patch.y0 + y as i32, x1: patch.x1, y1: patch.y0 + (y + rows) as i32 };
+        let image = photocraft_compose::render(doc, band);
+        if image.px.len() != pw * rows {
+            return;
+        }
+        for row in 0..rows {
+            for x in 0..pw {
+                let original = image.px[row * pw + x];
+                let i = ((y + row) * pw + x) * 4;
+                let mut diff = 0.0f32;
+                for c in 0..3 {
+                    // 맥락본과 같은 회색 합성 기준으로 비교한다.
+                    let orig = original[c] * original[3] + 0.5 * (1.0 - original[3]);
+                    diff = diff.max((pixels[i + c] - orig).abs());
+                }
+                pixels[i + 3] = diff_alpha(diff);
+            }
+        }
+        y += rows;
+    }
+}
+
 /// 지목 체크: 선택 영역(없으면 전체 문서)을 에이전트 inbox에 남긴다.
 /// 지시는 여기서 받지 않는다. 에이전트에게 채팅으로 넣는다.
 pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
@@ -568,15 +628,59 @@ pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
     let bounds = doc.selection.as_ref().map(|m| m.content_bounds().intersect(&doc.bounds())).filter(|b| !b.is_empty());
     let whole_document = bounds.is_none();
     let patch = bounds.unwrap_or_else(|| doc.bounds());
-    let (input_png, mask_png, width, height) = render_context(doc, whole_document)?;
     let exchange = crate::ai_queue::exchange_dir().ok_or_else(|| bad(CMD, "Agent exchange folder is unavailable"))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let now_ms = now.as_millis() as u64;
+    // 더블클릭 중복 방지: 같은 문서·같은 영역 지목이 방금 만들어졌으면
+    // 새 지목을 쌓지 않고 기존 것을 돌려준다. 지시 짝짓기가 밀리지 않게.
+    if let Ok(entries) = std::fs::read_dir(exchange.join("inbox")) {
+        for entry in entries.flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path().join("job.json")) else { continue };
+            let Ok(job) = serde_json::from_str::<Value>(&text) else { continue };
+            let same = job["documentId"].as_u64() == Some(doc.id.0)
+                && job["bounds"].as_array().is_some_and(|a| {
+                    a.len() == 4
+                        && a[0].as_i64() == Some(i64::from(patch.x0))
+                        && a[1].as_i64() == Some(i64::from(patch.y0))
+                        && a[2].as_i64() == Some(i64::from(patch.x1))
+                        && a[3].as_i64() == Some(i64::from(patch.y1))
+                })
+                && matches!(job["state"].as_str(), Some("marked" | "working"))
+                && now_ms.saturating_sub(job["createdAtMs"].as_u64().unwrap_or(0)) < 2000;
+            if same {
+                let id = job["id"].as_str().unwrap_or_default().to_owned();
+                return Ok(json!({"jobId": id, "state": job["state"], "wholeDocument": whole_document,
+                                 "duplicate": true, "path": entry.path().to_string_lossy()}));
+            }
+        }
+    }
+    // 참조이미지 1개: base64(referencePng) 또는 파일 경로(referencePath).
+    // 스크립트가 picture 2(images.image2)로 연결한다.
+    let reference: Option<Vec<u8>> = match params["referencePng"].as_str().filter(|v| !v.is_empty()) {
+        Some(value) if value.len() <= 12 * 1024 * 1024 => {
+            Some(base64::engine::general_purpose::STANDARD.decode(value).map_err(|_| bad(CMD, "Invalid reference image"))?)
+        }
+        Some(_) => return Err(bad(CMD, "Reference image is too large")),
+        None => match params["referencePath"].as_str().filter(|v| !v.is_empty()) {
+            Some(path) => Some(std::fs::read(path).map_err(|e| bad(CMD, format!("Could not read reference image: {e}")))?),
+            None => None,
+        },
+    };
+    if let Some(bytes) = &reference
+        && !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+    {
+        return Err(bad(CMD, "Reference image must be a PNG"));
+    }
+    let (input_png, mask_png, width, height) = render_context(doc, whole_document)?;
     let id = format!("mark-{}-{}", now.as_millis(), std::process::id());
     let dir = exchange.join("inbox").join(&id);
     std::fs::create_dir_all(&dir).map_err(|e| bad(CMD, format!("Could not create mark folder: {e}")))?;
     std::fs::write(dir.join("input.png"), &input_png).map_err(|e| bad(CMD, e.to_string()))?;
     std::fs::write(dir.join("mask.png"), &mask_png).map_err(|e| bad(CMD, e.to_string()))?;
-    let job = json!({
+    if let Some(bytes) = &reference {
+        std::fs::write(dir.join("reference.png"), bytes).map_err(|e| bad(CMD, e.to_string()))?;
+    }
+    let mut job = json!({
         "id": id,
         "state": "marked",
         "documentName": doc.name,
@@ -586,6 +690,7 @@ pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
         "documentBounds": [doc.bounds().x0, doc.bounds().y0, doc.bounds().x1, doc.bounds().y1],
         "wholeDocument": whole_document,
         "blankCanvas": whole_document && is_blank_canvas(doc),
+        "referenceFile": if reference.is_some() { json!("reference.png") } else { Value::Null },
         // 에이전트 이름은 본문 필드로 (한국어 이름은 HTTP 헤더에 못 넣는다).
         "agentName": params["agentName"].as_str().unwrap_or("뮤망이"),
         "agent_name": params["agentName"].as_str().unwrap_or("뮤망이"),
@@ -593,10 +698,30 @@ pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
         "panel_language": params["panelLanguage"].as_str().unwrap_or("ko"),
         "contextWidth": width,
         "contextHeight": height,
-        "createdAtMs": now.as_millis() as u64,
+        "createdAtMs": now_ms,
     });
+    // 회전·확장 아웃페인팅 지목: 모드·회전각·패딩을 그대로 넘긴다.
+    if let Some(mode) = params["mode"].as_str().filter(|m| !m.is_empty()) {
+        job["mode"] = json!(mode);
+    }
+    if let Some(degrees) = params["rotateDegrees"].as_f64() {
+        job["rotateDegrees"] = json!(degrees);
+    }
+    let pad_value = |key: &str| params["pad"][key].as_i64().or_else(|| params[&format!("pad{}", key[..1].to_uppercase() + &key[1..])].as_i64());
+    if ["left", "top", "right", "bottom"].iter().any(|k| pad_value(k).is_some()) {
+        job["pad"] = json!({
+            "left": pad_value("left").unwrap_or(0).max(0),
+            "top": pad_value("top").unwrap_or(0).max(0),
+            "right": pad_value("right").unwrap_or(0).max(0),
+            "bottom": pad_value("bottom").unwrap_or(0).max(0),
+        });
+        if job["mode"].is_null() {
+            job["mode"] = json!("outpaint");
+        }
+    }
     std::fs::write(dir.join("job.json"), serde_json::to_string_pretty(&job).unwrap_or_default()).map_err(|e| bad(CMD, e.to_string()))?;
-    Ok(json!({"jobId": id, "state": "marked", "wholeDocument": whole_document, "path": dir.to_string_lossy()}))
+    Ok(json!({"jobId": id, "state": "marked", "wholeDocument": whole_document,
+              "referenceFile": job["referenceFile"], "path": dir.to_string_lossy()}))
 }
 
 fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<[f32; 3]>)> {
@@ -620,28 +745,47 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
     available(s).map_err(EngineError::Other)?;
     let exchange = crate::ai_queue::exchange_dir().ok_or_else(|| bad(CMD, "Agent exchange folder is unavailable"))?;
     let doc_name = s.active().ok_or(EngineError::NoDocument)?.doc.name.clone();
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    // 결과는 만든 순서대로 가져온다 (재시도 후보 폴더명 정렬에 기대지 않는다).
+    let mut candidates: Vec<(u64, String, std::path::PathBuf, Value)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(exchange.join("output")) {
         for entry in entries.flatten() {
-            if entry.path().join("result.png").is_file() && entry.path().join("result.json").is_file() {
-                candidates.push(entry.path());
+            let dir = entry.path();
+            if !dir.join("result.png").is_file() {
+                continue;
             }
+            let Ok(text) = std::fs::read_to_string(dir.join("result.json")) else { continue };
+            let Ok(meta) = serde_json::from_str::<Value>(&text) else { continue };
+            if meta["state"].as_str() == Some("imported") {
+                continue;
+            }
+            // 아직 처리 중이거나 실패한 후보는 가져오지 않는다.
+            if let Ok(status_text) = std::fs::read_to_string(dir.join("status.json"))
+                && let Ok(status) = serde_json::from_str::<Value>(&status_text)
+                && matches!(status["state"].as_str(), Some("queued" | "working" | "failed"))
+            {
+                continue;
+            }
+            if let Some(name) = meta["documentName"].as_str().filter(|n| !n.is_empty())
+                && name != doc_name
+            {
+                continue;
+            }
+            let id = meta["id"].as_str().map(str::to_owned).unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+            let created = meta["createdAtMs"].as_u64().unwrap_or_else(|| {
+                std::fs::metadata(dir.join("result.json"))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0)
+            });
+            candidates.push((created, id, dir, meta));
         }
     }
-    candidates.sort();
-    for dir in candidates {
-        let Ok(text) = std::fs::read_to_string(dir.join("result.json")) else { continue };
-        let Ok(meta) = serde_json::from_str::<Value>(&text) else { continue };
-        if meta["state"].as_str() == Some("imported") {
-            continue;
-        }
-        if let Some(name) = meta["documentName"].as_str().filter(|n| !n.is_empty())
-            && name != doc_name
-        {
-            continue;
-        }
-        let id = meta["id"].as_str().map(str::to_owned).unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    for (_, id, dir, meta) in candidates {
         let whole_document = meta["wholeDocument"].as_bool() == Some(true);
+        let mode = meta["mode"].as_str().unwrap_or("");
         let bounds = meta["bounds"].as_array().and_then(|a| {
             Some(Rect { x0: a.first()?.as_i64()? as i32, y0: a.get(1)?.as_i64()? as i32, x1: a.get(2)?.as_i64()? as i32, y1: a.get(3)?.as_i64()? as i32 })
         });
@@ -649,14 +793,24 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
         let (out_w, out_h, rgb) = decode_png(&result_bytes)?;
         let doc = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
         let doc_rect = doc.bounds();
-        let patch = if whole_document { doc_rect } else { bounds.unwrap_or(doc_rect).intersect(&doc_rect) };
+        // 아웃페인팅 결과는 넓어진 캔버스 전체가 결과라 bounds가 문서를
+        // 넘어설 수 있다. 그 외 전체 문서 결과는 문서 크기로 맞춘다.
+        let patch = if mode == "outpaint" {
+            bounds.unwrap_or(doc_rect)
+        } else if whole_document {
+            doc_rect
+        } else {
+            bounds.unwrap_or(doc_rect).intersect(&doc_rect)
+        };
         if patch.is_empty() {
             continue;
         }
-        // 알파는 지목 당시 마스크 그대로. 없으면 선택 영역 전체를 쓴다.
-        let alpha = if whole_document {
+        let source_job = meta["sourceJobId"].as_str().unwrap_or(&id).to_owned();
+        // 알파: 전체 문서 편집은 바뀐 부분만(원본 해상도 유지), 선택 영역
+        // 결과는 지목 당시 마스크 그대로, 생성·아웃페인팅은 전체를 쓴다.
+        let alpha = if whole_document || mode == "outpaint" {
             vec![1.0; patch.width() as usize * patch.height() as usize]
-        } else if let Ok(mask_bytes) = std::fs::read(exchange.join("inbox").join(&id).join("mask.png"))
+        } else if let Ok(mask_bytes) = std::fs::read(exchange.join("inbox").join(&source_job).join("mask.png"))
             && let Ok((mw, mh, mask)) = decode_png(&mask_bytes)
         {
             let (pw, ph) = (patch.width() as usize, patch.height() as usize);
@@ -675,28 +829,44 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
             vec![1.0; patch.width() as usize * patch.height() as usize]
         };
         let planes: [Vec<f32>; 3] = [rgb.iter().map(|p| p[0]).collect(), rgb.iter().map(|p| p[1]).collect(), rgb.iter().map(|p| p[2]).collect()];
-        let pixels = composite_patch(&planes, out_w, out_w, out_h, doc_rect, patch, &alpha);
-        let outcome = s.edit("뮤즈 결과", |doc, active| {
-            let mut layer = Layer::raster(doc.next_layer_name("뮤즈 결과"), PixelFormat::RGBA8);
+        let src_rect = if mode == "outpaint" { patch } else { doc_rect };
+        let mut pixels = composite_patch_in(&planes, out_w, out_w, out_h, src_rect, patch, &alpha);
+        if whole_document && mode != "outpaint" && meta["blankCanvas"].as_bool() != Some(true) {
+            keep_changed_only(&mut pixels, &doc, patch);
+        }
+        let layer_name = result_layer_name(&meta);
+        let edit_label = layer_name.clone();
+        let outcome = s.edit(&edit_label, |doc, active| {
+            let mut layer = Layer::raster(doc.next_layer_name(&layer_name), PixelFormat::RGBA8);
             let surface = layer.surface_mut().ok_or_else(|| bad(CMD, "Could not create the result layer"))?;
             surface.write_region(patch, &pixels);
             surface.prune();
             let layer_id = doc.insert_above(None, layer);
             *active = Some(layer_id);
+            // 오른쪽·아래로 넓어진 아웃페인팅은 캔버스도 그만큼 넓힌다.
+            // 왼쪽·위 확장은 레이어가 음수 좌표에 남는다 (기존 레이어를
+            // 전부 미는 것은 캔버스 크기 명령의 몫이라 여기서 하지 않는다).
+            if patch.x0 >= 0 && patch.y0 >= 0 {
+                let (w, h) = (doc.size.width.max(patch.x1.max(0) as u32), doc.size.height.max(patch.y1.max(0) as u32));
+                doc.size = photocraft_geom::Size::new(w, h);
+            }
             Ok(layer_id)
         })?;
         // 같은 결과를 두 번 가져오지 않게 표시한다.
         let mut meta = meta;
         meta["state"] = json!("imported");
         let _ = std::fs::write(dir.join("result.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
-        let inbox_job = exchange.join("inbox").join(&id).join("job.json");
+        let inbox_job = exchange.join("inbox").join(&source_job).join("job.json");
         if let Ok(text) = std::fs::read_to_string(&inbox_job)
             && let Ok(mut job) = serde_json::from_str::<Value>(&text)
+            && job["outputId"].as_str().is_none_or(|output| output == id)
         {
             job["state"] = json!("imported");
             let _ = std::fs::write(&inbox_job, serde_json::to_string_pretty(&job).unwrap_or_default());
         }
-        return Ok(json!({"imported": 1, "jobId": id, "layer": outcome.0}));
+        return Ok(json!({"imported": 1, "jobId": id, "sourceJobId": source_job,
+                         "layer": outcome.0, "layerName": result_layer_name(&meta),
+                         "seed": meta["seed"], "attempt": meta["attempt"]}));
     }
     Err(EngineError::Other("가져올 뮤즈 결과가 없어요. 지목 체크 후 뮤즈에게 지시를 넣어 주세요.".into()))
 }
@@ -735,6 +905,32 @@ mod tests {
         layer.surface_mut().unwrap().write_region(doc.bounds(), &px);
         doc.insert_above(None, layer);
         assert!(!is_blank_canvas(&doc), "사진이 있으면 편집 경로");
+    }
+
+    #[test]
+    fn context_caps_large_photos_at_four_megapixels() {
+        let (sw, sh, _, _, _) = context_size_mp(6000, 4000, 4_000_000.0);
+        assert!(sw * sh <= 4_100_000, "{sw}x{sh} should stay near 4MP");
+        assert!(sw > 2048, "large photos keep more than the old 2048 cap");
+        assert_eq!(context_size_mp(800, 600, 4_000_000.0).0, 800);
+    }
+
+    #[test]
+    fn result_layer_name_uses_the_instruction() {
+        assert_eq!(result_layer_name(&json!({"layerName": "선글라스 씌워줘"})), "선글라스 씌워줘");
+        assert_eq!(result_layer_name(&json!({"instruction": "배경  지워줘"})), "배경 지워줘");
+        assert_eq!(result_layer_name(&json!({})), "뮤즈 결과");
+        let long = result_layer_name(&json!({"instruction": "가".repeat(80)}));
+        assert!(long.chars().count() <= 48 && long.ends_with('…'));
+    }
+
+    #[test]
+    fn diff_alpha_keeps_only_changed_pixels() {
+        assert_eq!(diff_alpha(0.0), 0.0);
+        assert_eq!(diff_alpha(10.0 / 255.0), 0.0);
+        assert_eq!(diff_alpha(1.0), 1.0);
+        let mid = diff_alpha(33.0 / 255.0);
+        assert!(mid > 0.2 && mid < 0.8);
     }
 
     #[test]

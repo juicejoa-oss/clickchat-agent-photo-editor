@@ -19,7 +19,7 @@ struct QueueUiState {
     persisted: Vec<PersistedAiJob>,
     refreshed_at: f64,
     dirty: bool,
-    marks: Vec<ai_queue::AgentMark>,
+    marks: Vec<crate::agent_status::AgentJobStatus>,
     /// 펼쳐진 상태인지. 기본은 상태 요약만 작게 보인다.
     expanded: bool,
 }
@@ -32,6 +32,7 @@ enum Action {
     Cancel(JobId),
     Remove(String),
     ClearFinished,
+    Retry(String),
 }
 
 fn state_label(state: &str) -> &str {
@@ -56,9 +57,9 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let now = ui.ctx().input(|i| i.time);
     let (persisted, marks) = {
         let Ok(mut guard) = state.lock() else { return };
-        if guard.dirty || now - guard.refreshed_at > 2.0 {
+        if guard.dirty || now - guard.refreshed_at > 1.0 {
             guard.persisted = ai_queue::list();
-            guard.marks = ai_queue::list_marks();
+            guard.marks = crate::agent_status::list_jobs();
             guard.refreshed_at = now;
             guard.dirty = false;
         }
@@ -73,12 +74,19 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         return;
     }
     let running = jobs.iter().filter(|job| job.state == "running").count() + marks.iter().filter(|m| m.state == "working").count();
-    let waiting = jobs.iter().filter(|job| job.state == "running" && job.progress <= 0.2).count() + marks.iter().filter(|m| m.state == "marked").count();
+    let waiting = jobs.iter().filter(|job| job.state == "running" && job.progress <= 0.2).count()
+        + marks.iter().filter(|m| matches!(m.state.as_str(), "marked" | "queued")).count();
     let done = jobs.iter().filter(|job| job.state == "done").count()
         + persisted.iter().filter(|job| job.state == "done").count()
         + marks.iter().filter(|m| matches!(m.state.as_str(), "done" | "imported")).count();
-    let failed =
-        jobs.iter().filter(|job| job.state == "failed").count() + persisted.iter().filter(|job| matches!(job.state.as_str(), "failed" | "interrupted")).count();
+    let failed = jobs.iter().filter(|job| job.state == "failed").count()
+        + persisted.iter().filter(|job| matches!(job.state.as_str(), "failed" | "interrupted")).count()
+        + marks.iter().filter(|m| m.state == "failed").count();
+    // 진행 중인 작업이 있으면 퍼센티지가 갱신되도록 주기적으로 다시 그린다.
+    if marks.iter().any(|m| m.is_active()) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(700));
+    }
+    let working_percent = marks.iter().filter(|m| m.state == "working").map(|m| m.percent()).max_by(f32::total_cmp);
     let expanded = state.lock().map(|guard| guard.expanded).unwrap_or(false);
     let title = crate::i18n::t2("Muse job queue", "뮤즈 작업 큐").to_owned();
     let has_finished = persisted.iter().any(|job| matches!(job.state.as_str(), "done" | "cancelled"));
@@ -92,15 +100,16 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         .title_bar(false)
         .show(ui.ctx(), |ui| {
             // 기본은 상태 요약만 작게. 클릭하면 펼쳐진다.
+            let percent = working_percent.map(|p| format!(" {p:.0}%")).unwrap_or_default();
             let summary = if crate::i18n::current().code() == "ko" {
                 format!(
-                    "뮤즈 작업  지목 {waiting} · 실행 {running} · 완료 {done}{}  {}",
+                    "뮤즈 작업  지목 {waiting} · 실행 {running}{percent} · 완료 {done}{}  {}",
                     if failed > 0 { format!(" · 실패 {failed}") } else { String::new() },
                     if expanded { "▾" } else { "▸" }
                 )
             } else {
                 format!(
-                    "Muse jobs  marked {waiting} · running {running} · done {done}{}  {}",
+                    "Muse jobs  queued {waiting} · running {running}{percent} · done {done}{}  {}",
                     if failed > 0 { format!(" · failed {failed}") } else { String::new() },
                     if expanded { "▾" } else { "▸" }
                 )
@@ -140,7 +149,30 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         crate::i18n::t2("Marked area", "지목한 영역")
                     });
                     ui.label(egui::RichText::new(&mark.document_name).weak());
+                    if let (Some(pos), Some(total)) = (mark.queue_position, mark.queue_total)
+                        && mark.is_active()
+                    {
+                        ui.label(egui::RichText::new(format!("({pos}/{total} in queue)")).weak());
+                    }
+                    if mark.state == "failed" && ui.small_button("Retry").clicked() {
+                        action = Some(Action::Retry(mark.id.clone()));
+                    }
                 });
+                if mark.is_active() || mark.state == "done" {
+                    let text = match &mark.message {
+                        Some(message) => format!("{:.0}%  {message}", mark.percent()),
+                        None => format!("{:.0}%", mark.percent()),
+                    };
+                    ui.add(egui::ProgressBar::new(mark.percent() / 100.0).text(text));
+                }
+                if mark.retry_requested && mark.state != "failed" {
+                    ui.label(egui::RichText::new("Retry requested. Waiting for Muse to pick it up.").weak());
+                }
+                if let Some(error) = &mark.error
+                    && mark.state == "failed"
+                {
+                    ui.label(egui::RichText::new(error).color(ui.visuals().error_fg_color));
+                }
             }
             if !persisted.is_empty() {
                 if !jobs.is_empty() {
@@ -197,6 +229,16 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
         Action::ClearFinished => {
             ai_queue::clear_finished();
+            mark_dirty(&state);
+        }
+        Action::Retry(id) => {
+            match crate::agent_status::request_retry(&id) {
+                Ok(()) => {
+                    app.ui.status = "Retry requested. Muse will pick the job up again.".into();
+                    app.ui.status_error = false;
+                }
+                Err(e) => crate::notices::error(app, e),
+            }
             mark_dirty(&state);
         }
     }

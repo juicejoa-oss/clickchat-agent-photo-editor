@@ -161,7 +161,12 @@ impl PhotocraftApp {
         #[cfg(target_os = "windows")]
         {
             let files = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
-            if !files.is_empty() {
+            // 참조이미지 칸에 떨어진 파일은 문서로 열지 않고 참조로 받는다.
+            let reference_paths: Vec<std::path::PathBuf> = files.iter().map(|file| file.path().to_path_buf()).collect();
+            if !files.is_empty() && crate::agent_strip::take_reference_drop(&ctx, ctx.pointer_latest_pos(), &reference_paths) {
+                self.ui.status = "Reference image attached to the next mark.".into();
+                self.ui.status_error = false;
+            } else if !files.is_empty() {
                 let files = files
                     .into_iter()
                     .map(|file| {
@@ -280,7 +285,7 @@ impl PhotocraftApp {
             .body(|ui, cx, app| {
                 // 오른쪽 Muse 웹뷰 스트립 예약: 본문만 줄고 헤더·상태바는 전체 너비.
                 let panels_hidden = cx.shell().is_some_and(|shell| shell.panels_hidden());
-                let mut run = |ui: &mut egui::Ui| {
+                let mut run = |app: &mut PhotocraftApp, ui: &mut egui::Ui| {
                     canvas::document_area::each_pass(app, ui.ctx());
                     if home {
                         canvas::document_area(app, ui);
@@ -290,10 +295,17 @@ impl PhotocraftApp {
                     notices::show(app, ui);
                     smart_svg_ui::host(app, &ui.ctx().clone());
                 };
+                // 오른쪽 고정 스트립(Mark/Reference/Next)은 웹뷰 왼쪽에 예약된다.
                 #[cfg(not(target_arch = "wasm32"))]
-                crate::muse_panel::with_body(ui, &mut run);
+                crate::muse_panel::with_body(ui, |ui| {
+                    if home {
+                        run(app, ui);
+                    } else {
+                        crate::agent_strip::with_strip(app, ui, &mut run);
+                    }
+                });
                 #[cfg(target_arch = "wasm32")]
-                run(ui);
+                run(app, ui);
             })
             .show(ui, self);
         self.ui.view.screen_mode = mode;
@@ -303,6 +315,8 @@ impl PhotocraftApp {
             let hide = crate::mini_panel::is_active(&ctx) || !self.framework.dialogs.open_dialogs().is_empty();
             crate::muse_panel::show(ui, hide);
             crate::muse_panel::auto_import(self, &ctx);
+            // 위쪽 작은 아이콘 툴팁: 웹뷰에 가리지 않게 왼쪽 아래로 직접 그린다.
+            crate::agent_strip::show_tips(&ctx);
         }
         // The Properties Reset session starts anew once the panel was not shown (`properties_hidden`).
         // Home shows no dock, so no Properties panel either.

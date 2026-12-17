@@ -71,22 +71,29 @@ pub fn with_body<R>(ui: &mut egui::Ui, run: impl FnOnce(&mut egui::Ui) -> R) -> 
         st.custom_width = load_width();
     }
     let custom = shared.lock().ok().and_then(|st| st.custom_width);
-    let width = custom
-        .map(|w| w.clamp(340.0, 460.0))
-        .unwrap_or_else(|| strip_width(ctx.content_rect().width()))
-        .min(full.width() * 0.5);
+    let width = custom.map(|w| w.clamp(340.0, 460.0)).unwrap_or_else(|| strip_width(ctx.content_rect().width())).min(full.width() * 0.5);
     let strip = egui::Rect::from_min_max(egui::pos2(full.right() - width, full.top()), full.max);
     if let Ok(mut st) = shared.lock() {
         st.strip = Some(strip);
     }
+    let body = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - width, full.bottom()));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(*ui.layout()));
+    child.set_clip_rect(body);
+    let out = run(&mut child);
     // 경계 드래그로 너비 조절 (340~460px, 기억한다).
-    let handle = egui::Rect::from_min_max(
-        egui::pos2(strip.left() - 3.0, full.top()),
-        egui::pos2(strip.left() + 3.0, full.bottom()),
-    );
+    // 핸들은 본문을 그린 뒤에 등록해야 본문 위젯보다 위에 있어 드래그를
+    // 가져간다. 또 웹뷰(네이티브 자식 창) 아래로 들어간 부분은 마우스를
+    // 못 받으므로, 핸들 전체를 스트립 왼쪽(본문 쪽)에만 둔다.
+    let handle = egui::Rect::from_min_max(egui::pos2(strip.left() - 10.0, full.top()), egui::pos2(strip.left(), full.bottom()));
     let response = ui.interact(handle, egui::Id::unique("photojanmang-muse-strip-drag"), egui::Sense::drag());
     if response.hovered() || response.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        // 잡을 수 있는 경계임을 보이게 한다.
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(egui::pos2(strip.left() - 3.0, full.top()), egui::pos2(strip.left(), full.bottom())),
+            0.0,
+            ui.visuals().selection.bg_fill,
+        );
     }
     if response.dragged()
         && let Some(pos) = response.interact_pointer_pos()
@@ -95,16 +102,22 @@ pub fn with_body<R>(ui: &mut egui::Ui, run: impl FnOnce(&mut egui::Ui) -> R) -> 
         if let Ok(mut st) = shared.lock() {
             st.custom_width = Some(new_width);
         }
+        ui.ctx().request_repaint();
     }
     if response.drag_stopped()
         && let Some(w) = shared.lock().ok().and_then(|st| st.custom_width)
     {
         save_width(w);
     }
-    let body = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - width, full.bottom()));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(*ui.layout()));
-    child.set_clip_rect(body);
-    run(&mut child)
+    out
+}
+
+/// 열려 있는 웹뷰 스트립의 왼쪽 경계 x. 툴팁이 웹뷰 아래로 들어가지 않게
+/// 오른쪽 끝을 여기서 끊는 데 쓴다.
+pub fn strip_left(ctx: &egui::Context) -> Option<f32> {
+    let st = state(ctx);
+    let guard = st.lock().ok()?;
+    if guard.open { guard.strip.map(|rect| rect.left()) } else { None }
 }
 
 /// 편집기 메인 창 HWND. 앱 시작 때 한 번 등록한다 (Windows 웹뷰 부모 창).
@@ -231,15 +244,13 @@ pub fn show(ui: &mut egui::Ui, hide: bool) {
         if let Some(error) = error
             && let Some(strip) = strip
         {
-            egui::Area::new(egui::Id::unique("photojanmang-muse-error"))
-                .fixed_pos(strip.min + egui::vec2(12.0, 12.0))
-                .show(&ctx, |ui| {
-                    ui.set_max_width(strip.width() - 24.0);
-                    ui.label(egui::RichText::new(error).color(ui.visuals().error_fg_color));
-                    if ui.button(crate::i18n::t2("Open Muse in a browser", "브라우저에서 Muse 열기")).clicked() {
-                        open_muse_window();
-                    }
-                });
+            egui::Area::new(egui::Id::unique("photojanmang-muse-error")).fixed_pos(strip.min + egui::vec2(12.0, 12.0)).show(&ctx, |ui| {
+                ui.set_max_width(strip.width() - 24.0);
+                ui.label(egui::RichText::new(error).color(ui.visuals().error_fg_color));
+                if ui.button(crate::i18n::t2("Open Muse in a browser", "브라우저에서 Muse 열기")).clicked() {
+                    open_muse_window();
+                }
+            });
         }
     }
     if visible {
@@ -268,7 +279,7 @@ pub fn auto_import(app: &mut crate::PhotocraftApp, ctx: &egui::Context) {
     if app.session.active().is_none() {
         return;
     }
-    let has_done = photocraft_engine::ai_queue::list_marks().iter().any(|m| m.state == "done");
+    let has_done = crate::agent_status::list_jobs().iter().any(|j| j.state == "done");
     if !has_done {
         return;
     }

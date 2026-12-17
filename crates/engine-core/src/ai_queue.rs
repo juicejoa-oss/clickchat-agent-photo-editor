@@ -614,6 +614,45 @@ pub struct AgentMark {
     pub bounds: Option<[i32; 4]>,
     pub whole_document: bool,
     pub created_at_ms: u64,
+    /// 에이전트가 처리할 때 기록하는 지시·결과 정보 (지목 시점에는 없다).
+    pub instruction: Option<String>,
+    pub layer_name: Option<String>,
+    /// edit | generate | outpaint
+    pub mode: Option<String>,
+    pub reference_file: Option<String>,
+    pub seed: Option<i64>,
+    pub attempt: Option<u32>,
+    /// 결과가 쌓인 output 폴더 id (재시도 후보도 같은 폴더를 덮어쓴다).
+    pub output_id: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 에이전트 처리 진행 상태 (output/<id>/status.json).
+/// 스크립트가 ComfyUI 진행률을 퍼센티지로 기록하고, 실패하면 이유를 남긴다.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentStatus {
+    pub id: String,
+    /// queued | working | done | failed
+    pub state: String,
+    pub percent: u32,
+    /// 표시용 퍼센티지 (percent와 같은 값, 편집기 규격 필드).
+    pub progress_percent: Option<f32>,
+    pub stage: String,
+    pub message: Option<String>,
+    pub error: Option<String>,
+    pub source_job_id: Option<String>,
+    pub attempt: Option<u32>,
+    pub seed: Option<i64>,
+    pub layer_name: Option<String>,
+    pub instruction: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+pub fn agent_status(output_id: &str) -> Option<AgentStatus> {
+    let dir = exchange_dir()?;
+    let path = job_dir(&dir.join("output"), output_id)?.join("status.json");
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
 pub fn list_marks() -> Vec<AgentMark> {

@@ -2,77 +2,455 @@
 """PhotoJanMang 에이전트 처리기.
 
 편집기는 지목만 inbox에 남긴다. 에이전트(뮤즈)가 채팅 지시를 받아 이
-스크립트로 ComfyUI를 돌린다: 사진 수정은 MOSS-Image Edit, 빈 캔버스
-생성은 Krea 2 Turbo. 결과는 output/<id>/result.png + result.json으로
-남기고, 편집기의 "결과 가져오기"가 레이어로 합성한다.
+스크립트로 ComfyUI를 돌린다: 사진 수정은 Ideogram 4.6 Dev, 빈 캔버스
+생성은 Krea 2 Turbo, 회전·확장은 Ideogram 4.6 Dev + Outpaint LoRA.
+결과는 output/<id>/result.png + result.json으로 남기고, 진행 상태는
+output/<id>/status.json에 기록한다. 편집기의 "결과 가져오기"가
+result.json의 layerName으로 레이어를 만든다.
 
-사용: photojanmang-agent.py --exchange D:\\muse1\\photojanmang \
-        --prompt "Add red-tinted sunglasses with a black frame over her eyes" [--job mark-...]
+사용 예:
+  # 가장 오래된 지목 1건 처리
+  photojanmang-agent.py --exchange D:\\muse1\\photojanmang \
+      --prompt "Add red-tinted sunglasses over her eyes" --label "선글라스 씌워줘"
+  # 지목 여러 건 + 지시 여러 개: 오래된 지목부터 순서대로 짝짓는다
+  photojanmang-agent.py --prompt "..." --prompt "..." --label "..." --label "..."
+  # 다른 후보 뽑기 (시드 변경 재시도, 같은 output 폴더를 덮어쓰되
+  # 재시도가 실패하면 이전 후보를 되돌린다)
+  photojanmang-agent.py --job mark-... --retry
+  # 회전·확장 아웃페인팅 (지목 job.json의 mode/pad/rotateDegrees도 읽는다)
+  photojanmang-agent.py --job mark-... --mode outpaint --pad 256,0,256,0 \
+      --prompt "Continue the beach and sky into the new area"
+
 프롬프트는 에이전트가 영어로 다듬어 넣는다. 편집기에는 입력창이 없다.
+같은 지목은 두 번 처리하지 않는다: 잠금 파일 + 상태 전이로 막고,
+다시 뽑으려면 --retry를 명시해야 한다.
 """
-import argparse, json, sys, time, urllib.request, uuid
+import argparse, base64, json, math, os, socket, struct, sys
+import threading, time, urllib.error, urllib.parse, urllib.request, uuid, zlib
 from pathlib import Path
 
-COMFY = "http://127.0.0.1:8188"
+COMFY = os.environ.get("PHOTOJANMANG_COMFY", "http://127.0.0.1:8188")
 MODELS = {
     "krea_model": r"krea2\krea2_turbo_fp8_scaled.safetensors",
     "krea_clip": "qwen3vl_4b_fp8_scaled.safetensors",
     "krea_vae": "qwen_image_vae.safetensors",
-    "moss_model": r"moss\moss-image-sft-dit-int8-convrot.safetensors",
-    "moss_clip": r"moss\qwen3.5_9b_uncensored_int8_convrot.safetensors",
-    "moss_vae": r"moss\flux2-vae.safetensors",
-    "moss_edit_lora": r"moss\Edit\moss_image_edit_lora_rank_64_bf16.safetensors",
+    "ideogram_model": r"ideogram\ideogram_4.6_int8_convrot.safetensors",
+    "ideogram_clip": r"qwen2.1\qwen3vl_8b_int8_convrot.safetensors",
+    "ideogram_vae": r"ideogram\flux2-vae.safetensors",
+    "ideogram_magic_lora": r"ideogram\qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+    "ideogram_keep_words_lora": r"ideogram\qwen3vl_8b_ideogram_4.6_magic_prompt_keep_words_bf16.safetensors",
+    # Rotate+Outpaint 워크플로(AusBoss)의 Outpaint LoRA. PC D:\models 아래
+    # ideogram 폴더에 둔 것으로 가정한다. 다르면 --outpaint-lora로 넘긴다.
+    "ideogram_outpaint_lora": r"ideogram\ideogram-4.6-dev-outpaint.safetensors",
 }
+OUTPAINT_PROMPT = ("Outpaint the image: replace the solid gray areas with a "
+                   "seamless continuation of the scene, keeping the existing "
+                   "picture unchanged.")
+REFERENCE_FILES = ("reference.png", "reference-1.png", "reference1.png",
+                   "ref.png", "picture2.png", "reference.jpg", "reference.jpeg")
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except Exception:
+        return None
+
+
+def write_json_atomic(path, obj):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def layer_name(instruction, label=""):
+    """결과 레이어 이름: 사용자 지시(label 우선)를 짧게 자른 것."""
+    text = " ".join((label or instruction or "").split()).strip()
+    if not text:
+        return "뮤즈 결과"
+    if len(text) > 48:
+        text = text[:47].rstrip() + "…"
+    return text
+
+
+def png_size(data):
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return struct.unpack(">II", data[16:24])
+    return None
+
+
+# ── 상태 파일 ────────────────────────────────────────────────────────────────
+
+class Status:
+    """output/<id>/status.json. 편집기가 폴링해 진행률·실패 이유를 보여준다."""
+
+    def __init__(self, out_dir, job_id, extra=None, mirrors=()):
+        # 정본은 output/<id>/status.json, 편집기 규격대로 inbox/<id>에도
+        # 같은 내용을 미러링한다. progressPercent/message가 표시용 필드다.
+        self.paths = [Path(out_dir) / "status.json"] + [Path(m) for m in mirrors]
+        self.fields = {"id": job_id, "state": "queued", "percent": 0,
+                       "progressPercent": 0, "stage": "queued",
+                       "message": "Queued", "error": None,
+                       "startedAtMs": now_ms(), "updatedAtMs": now_ms()}
+        if extra:
+            self.fields.update(extra)
+        self._lock = threading.Lock()
+        self.write()
+
+    def write(self):
+        self.fields["updatedAtMs"] = now_ms()
+        self.fields["progressPercent"] = self.fields["percent"]
+        self.fields["message"] = self.fields["stage"]
+        for path in self.paths:
+            try:
+                write_json_atomic(path, self.fields)
+            except OSError:
+                pass  # 상태 기록 실패가 생성 자체를 막으면 안 된다
+
+    _KEEP = object()
+
+    def update(self, state=None, percent=None, stage=None, error=_KEEP):
+        with self._lock:
+            if state:
+                self.fields["state"] = state
+            if percent is not None:
+                # 진행률은 뒤로 가지 않는다 (노드마다 0부터 다시 세므로).
+                self.fields["percent"] = max(self.fields["percent"],
+                                              max(0, min(100, int(round(percent)))))
+            if stage:
+                self.fields["stage"] = stage
+            if error is not Status._KEEP:
+                # error=None이면 지운다 (일시 오류 뒤 성공한 경우 등).
+                self.fields["error"] = error
+            self.write()
+
+
+# ── ComfyUI 통신 ─────────────────────────────────────────────────────────────
 
 def node(cls, **inputs):
     return {"class_type": cls, "inputs": inputs}
 
+
+def _open(req, timeout):
+    """HTTP 오류 본문까지 실어 던진다 (노드 검증 실패 이유가 본문에 있다)."""
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")[:800]
+        raise RuntimeError(f"ComfyUI HTTP {e.code}: {body}") from e
+
+
 def post_json(path, obj):
     req = urllib.request.Request(COMFY + path, data=json.dumps(obj).encode(),
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with _open(req, timeout=120) as r:
         return json.loads(r.read())
 
+
 def get_json(path):
-    with urllib.request.urlopen(COMFY + path, timeout=30) as r:
+    with _open(COMFY + path, timeout=30) as r:
         return json.loads(r.read())
+
 
 def upload(png_bytes, filename):
     boundary = "photojanmang-" + uuid.uuid4().hex
+    mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp"}.get(Path(filename).suffix.lower(), "image/png")
     body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; "
-            f"filename=\"{filename}\"\r\nContent-Type: image/png\r\n\r\n").encode() + png_bytes + \
+            f"filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n").encode() + png_bytes + \
            (f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n--{boundary}--\r\n").encode()
     req = urllib.request.Request(COMFY + "/upload/image", data=body,
                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-    with urllib.request.urlopen(req, timeout=120) as r:
+    with _open(req, timeout=120) as r:
         v = json.loads(r.read())
     return f"{v['subfolder']}/{v['name']}" if v.get("subfolder") else v["name"]
 
-def moss_graph(prompt, image_name, seed):
-    def encode(text):
-        return node("TextEncodeMOSSImageEdit", clip=["4", 0], prompt=text,
-                    edit_format="Moss-Image-Edit", **{"images.image_0": ["7", 0]},
-                    image_strength=1.0, vae=["5", 0])
-    return {
-        "1": node("UNETLoader", unet_name=MODELS["moss_model"], weight_dtype="default"),
-        "2": node("LoraLoaderModelOnly", model=["1", 0], lora_name=MODELS["moss_edit_lora"], strength_model=1.0),
-        "3": node("SkipLayerGuidanceDiT", model=["2", 0], double_layers="", single_layers="22",
-                  scale=3.0, start_percent=0.0, end_percent=1.0, rescaling_scale=0.0),
-        "4": node("CLIPLoader", clip_name=MODELS["moss_clip"], type="moss_image"),
-        "5": node("VAELoader", vae_name=MODELS["moss_vae"]),
-        "6": node("LoadImage", image=image_name),
-        "7": node("ImageScaleToTotalPixels", image=["6", 0], upscale_method="lanczos",
-                  megapixels=1.0, resolution_steps=16),
-        "8": encode(prompt),
-        "9": encode("nsfw, worst quality, bad anatomy, watermark, jpeg artifact"),
-        "10": node("GetImageSize", image=["7", 0]),
-        "11": node("EmptyFlux2LatentImage", width=["10", 0], height=["10", 1], batch_size=1),
-        "12": node("KSampler", model=["3", 0], seed=seed, steps=30, cfg=4.0,
-                   sampler_name="euler", scheduler="normal", positive=["8", 0],
-                   negative=["9", 0], latent_image=["11", 0], denoise=1.0),
-        "13": node("VAEDecode", samples=["12", 0], vae=["5", 0]),
-        "14": node("SaveImage", images=["13", 0], filename_prefix="photojanmang"),
+
+class ProgressSocket(threading.Thread):
+    """ComfyUI /ws 진행 메시지 수신 (표준 라이브러리만으로 최소 구현).
+
+    progress 메시지의 value/max가 샘플러 스텝 진행률이다. 연결이 실패해도
+    생성은 계속되고 status.json은 마지막 퍼센티지에 머문다.
+    """
+
+    def __init__(self, client_id, on_event):
+        super().__init__(daemon=True)
+        self.client_id = client_id
+        self.on_event = on_event
+        self.stop_flag = threading.Event()
+
+    def stop(self):
+        self.stop_flag.set()
+
+    def run(self):
+        try:
+            self._run()
+        except Exception:
+            pass
+
+    def _run(self):
+        parsed = urllib.parse.urlparse(COMFY)
+        host, port = parsed.hostname or "127.0.0.1", parsed.port or 8188
+        sock = socket.create_connection((host, port), timeout=10)
+        # 짧은 타임아웃은 stop 확인용이다. 프레임이 오래 안 와도(모델
+        # 로딩·Magic Prompt) 연결을 버리지 않고 계속 기다린다.
+        sock.settimeout(1.0)
+        key = base64.b64encode(os.urandom(16)).decode()
+        sock.sendall((f"GET /ws?clientId={self.client_id} HTTP/1.1\r\n"
+                      f"Host: {host}:{port}\r\nUpgrade: websocket\r\n"
+                      "Connection: Upgrade\r\n"
+                      f"Sec-WebSocket-Key: {key}\r\n"
+                      "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self._recv(sock, 4096)
+            if not chunk:
+                return
+            buf += chunk
+        _, buf = buf.split(b"\r\n\r\n", 1)
+        fragments = b""
+        text_fragments = False
+        while not self.stop_flag.is_set():
+            frame, buf = self._read_frame(sock, buf)
+            if frame is None:
+                return
+            fin, opcode, payload = frame
+            if opcode == 9:  # ping -> pong (클라이언트 프레임은 마스킹 필수)
+                mask = os.urandom(4)
+                masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                sock.sendall(bytes([0x8A, 0x80 | len(payload)]) + mask + masked)
+            elif opcode == 1 or (opcode == 0 and text_fragments):
+                # 텍스트 프레임만 JSON이다. 바이너리 프리뷰(opcode 2)는 버린다.
+                text_fragments = True
+                fragments += payload
+                if fin:
+                    try:
+                        self.on_event(json.loads(fragments.decode("utf-8", "replace")))
+                    except Exception:
+                        pass
+                    fragments = b""
+                    text_fragments = False
+            elif opcode == 8:
+                return
+
+    def _recv(self, sock, count):
+        """타임아웃은 stop 확인만 하고 계속 기다린다. 닫히면 b""."""
+        while not self.stop_flag.is_set():
+            try:
+                return sock.recv(count)
+            except (socket.timeout, TimeoutError):
+                continue
+        return b""
+
+    def _read_exact(self, sock, buf, count):
+        while len(buf) < count:
+            chunk = self._recv(sock, 65536)
+            if not chunk:
+                return None, buf
+            buf += chunk
+        return buf[:count], buf[count:]
+
+    def _read_frame(self, sock, buf):
+        head, buf = self._read_exact(sock, buf, 2)
+        if head is None:
+            return None, buf
+        fin, opcode = bool(head[0] & 0x80), head[0] & 0x0F
+        length = head[1] & 0x7F
+        if length == 126:
+            raw, buf = self._read_exact(sock, buf, 2)
+            if raw is None:
+                return None, buf
+            length = struct.unpack(">H", raw)[0]
+        elif length == 127:
+            raw, buf = self._read_exact(sock, buf, 8)
+            if raw is None:
+                return None, buf
+            length = struct.unpack(">Q", raw)[0]
+        if head[1] & 0x80:  # 서버 프레임은 보통 마스킹 없음
+            mask, buf = self._read_exact(sock, buf, 4)
+            if mask is None:
+                return None, buf
+        else:
+            mask = None
+        payload, buf = self._read_exact(sock, buf, length)
+        if payload is None:
+            return None, buf
+        if mask:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return (fin, opcode, payload), buf
+
+
+def run_graph(graph, status, stage_labels=None, timeout=900):
+    """그래프를 제출하고 진행률을 status에 흘리며 결과 PNG를 받는다."""
+    stage_labels = stage_labels or {}
+    client_id = uuid.uuid4().hex
+
+    def on_event(msg):
+        kind, data = msg.get("type"), msg.get("data") or {}
+        if kind == "progress" and data.get("max"):
+            status.update(state="working",
+                          percent=5 + 90 * data["value"] / data["max"],
+                          stage=stage_labels.get(str(data.get("node")), "generating"))
+        elif kind == "executing" and data.get("node"):
+            status.update(state="working",
+                          stage=stage_labels.get(str(data["node"]), "working"))
+        elif kind == "execution_error":
+            status.update(state="working", stage="error",
+                          error=str(data.get("exception_message") or "ComfyUI error")[:500])
+
+    ws = ProgressSocket(client_id, on_event)
+    ws.start()
+    start = time.time()
+    try:
+        status.update(state="working", percent=2, stage="submitting")
+        pid = post_json("/prompt", {"prompt": graph, "client_id": client_id})["prompt_id"]
+        status.update(percent=5, stage="queued in ComfyUI")
+        while time.time() - start < timeout:
+            hist = get_json(f"/history/{pid}")
+            if pid in hist:
+                entry = hist[pid]
+                if entry.get("status", {}).get("status_str") == "error":
+                    raise RuntimeError(f"ComfyUI error: {entry['status']}")
+                images = [img for out in entry.get("outputs", {}).values()
+                          for img in out.get("images", [])]
+                if not images and entry.get("status", {}).get("completed"):
+                    raise RuntimeError("ComfyUI finished without producing an image")
+                for out in entry.get("outputs", {}).values():
+                    for img in out.get("images", []):
+                        q = urllib.parse.urlencode(
+                            {"filename": img["filename"],
+                             "subfolder": img.get("subfolder", ""),
+                             "type": img.get("type", "output")})
+                        status.update(percent=97, stage="downloading result")
+                        with urllib.request.urlopen(f"{COMFY}/view?{q}", timeout=120) as r:
+                            return r.read(), time.time() - start
+            time.sleep(2)
+        # 타임아웃이면 ComfyUI 쪽 생성도 멈춘다 (안 그러면 큐에 남는다).
+        try:
+            post_json("/interrupt", {})
+        except Exception:
+            pass
+        raise TimeoutError(f"ComfyUI timed out after {timeout}s")
+    finally:
+        ws.stop()
+
+
+# ── 그래프 ───────────────────────────────────────────────────────────────────
+
+def _reference_nodes(graph, reference_name, reference_mp):
+    """참조이미지 1개를 picture 2(images.image2)로 연결할 노드를 넣는다."""
+    graph["22"] = node("LoadImage", image=reference_name)
+    graph["23"] = node("ResizeImageMaskNode", input=["22", 0],
+                       resize_type="scale total pixels",
+                       **{"resize_type.megapixels": reference_mp},
+                       scale_method="area")
+    return ["23", 0]
+
+
+def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
+                   reference_name=None, reference_mp=1.0):
+    # AusBoss Edit Only 워크플로의 핵심 편집 서브그래프만 추출한 API 그래프.
+    # 설명 타일·Compare·SeedVR2 업스케일·bf16 스위치는 뺐다.
+    # 프롬프트는 에이전트가 영어로 다듬고 Magic Prompt가 JSON 캡션으로 바꾸며,
+    # Snapback이 안 바뀐 픽셀을 원본에서 복원해 주변부를 지킨다.
+    # 전체 사진은 picture 1로 Magic Prompt와 ReferenceMultiLatent 양쪽에,
+    # 참조이미지가 있으면 picture 2로 역시 양쪽에 연결한다.
+    graph = {
+        "1": node("UNETLoader", unet_name=MODELS["ideogram_model"], weight_dtype="default"),
+        "2": node("CLIPLoader", clip_name=MODELS["ideogram_clip"], type="ideogram4"),
+        "3": node("VAELoader", vae_name=MODELS["ideogram_vae"]),
+        "4": node("LoadImage", image=image_name),
+        # 전체 사진을 목표 MP로 줄이고 32픽셀 그리드에 맞춘다. 기본 2MP.
+        "21": node("ResizeImageMaskNode", input=["4", 0],
+                   resize_type="scale total pixels",
+                   **{"resize_type.megapixels": megapixels},
+                   scale_method="area"),
+        "5": node("ResizeImageMaskNode", input=["21", 0],
+                  resize_type="stretch to multiple", **{"resize_type.multiple": 32},
+                  scale_method="lanczos"),
+        "18": node("LoraLoader", model=["1", 0], clip=["2", 0],
+                   lora_name=MODELS["ideogram_magic_lora"],
+                   strength_model=0.0, strength_clip=1.0),
+        "19": node("LoraLoader", model=["18", 0], clip=["18", 1],
+                   lora_name=MODELS["ideogram_keep_words_lora"],
+                   strength_model=0.0, strength_clip=1.0),
+        "20": node("Ideogram46MagicPrompt", clip=["19", 1], prompt=prompt,
+                   seed=42, max_length=2048, temperature=0.7, top_k=20, top_p=0.8,
+                   width=["8", 0], height=["8", 1],
+                   **{"images.image1": ["5", 0]}),
+        "6": node("CLIPTextEncode", text=["20", 0], clip=["2", 0]),
+        "7": node("ReferenceMultiLatent", positive=["6", 0],
+                  resolution="keep resolution", vae=["3", 0],
+                  **{"images.image1": ["5", 0]}),
+        "8": node("GetImageSize", image=["5", 0]),
+        "9": node("EmptyFlux2LatentImage", width=["8", 0], height=["8", 1], batch_size=1),
+        "10": node("Ideogram4Scheduler", steps=12, width=["8", 0], height=["8", 1],
+                   mu=1.25, std=2.25, alpha=0.25),
+        "11": node("KSamplerSelect", sampler_name="euler"),
+        "12": node("BasicGuider", model=["1", 0], conditioning=["7", 0]),
+        "13": node("RandomNoise", noise_seed=seed),
+        "14": node("SamplerCustomAdvanced", noise=["13", 0], guider=["12", 0],
+                   sampler=["11", 0], sigmas=["10", 0], latent_image=["9", 0]),
+        "15": node("VAEDecode", samples=["14", 0], vae=["3", 0]),
+        # Snapback 참조는 축소 전 원본이라 안 바뀐 부분은 입력 해상도 그대로다.
+        "16": node("Ideogram46Snapback", image=["15", 0], reference=["4", 0],
+                   change_threshold=15, blur=8, feather=60, shade_match=True),
+        "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang"),
     }
+    if reference_name:
+        ref = _reference_nodes(graph, reference_name, reference_mp)
+        graph["20"]["inputs"]["images.image2"] = ref
+        graph["7"]["inputs"]["images.image2"] = ref
+    return graph
+
+
+def outpaint_graph(prompt, canvas_name, mask_name, seed, lora_name=None,
+                   reference_name=None, reference_mp=1.0):
+    # AusBoss Rotate+Outpaint 워크플로의 핵심 그래프: 회전·패딩으로 만든
+    # 회색 캔버스(canvas)와 새 영역 마스크를 스크립트가 준비해 넘기고,
+    # Outpaint LoRA(0.5)를 얹은 Ideogram이 회색을 채운다. 프롬프트는
+    # LoRA 학습 문장 + 사용자 한 문장이며 Magic Prompt는 쓰지 않는다.
+    # Snapback은 마스크 영역만 그린 결과를 남기고 나머지는 캔버스 원본을
+    # 되돌린다 (threshold 255 / blur 0 / feather 24, 워크플로 값 그대로).
+    graph = {
+        "1": node("UNETLoader", unet_name=MODELS["ideogram_model"], weight_dtype="default"),
+        "2": node("CLIPLoader", clip_name=MODELS["ideogram_clip"], type="ideogram4"),
+        "3": node("VAELoader", vae_name=MODELS["ideogram_vae"]),
+        "4": node("LoraLoader", model=["1", 0], clip=["2", 0],
+                  lora_name=lora_name or MODELS["ideogram_outpaint_lora"],
+                  strength_model=0.5, strength_clip=0.0),
+        "5": node("LoadImage", image=canvas_name),
+        "24": node("LoadImageMask", image=mask_name, channel="red"),
+        "6": node("CLIPTextEncode", text=prompt, clip=["2", 0]),
+        "7": node("ReferenceMultiLatent", positive=["6", 0],
+                  resolution="keep resolution", vae=["3", 0],
+                  **{"images.image1": ["5", 0]}),
+        "8": node("GetImageSize", image=["5", 0]),
+        "9": node("EmptyFlux2LatentImage", width=["8", 0], height=["8", 1], batch_size=1),
+        "10": node("Ideogram4Scheduler", steps=12, width=["8", 0], height=["8", 1],
+                   mu=1.25, std=2.25, alpha=0.25),
+        "11": node("KSamplerSelect", sampler_name="euler"),
+        "12": node("BasicGuider", model=["4", 0], conditioning=["7", 0]),
+        "13": node("RandomNoise", noise_seed=seed),
+        "14": node("SamplerCustomAdvanced", noise=["13", 0], guider=["12", 0],
+                   sampler=["11", 0], sigmas=["10", 0], latent_image=["9", 0]),
+        "15": node("VAEDecode", samples=["14", 0], vae=["3", 0]),
+        "16": node("Ideogram46Snapback", image=["15", 0], reference=["5", 0],
+                   change_threshold=255, blur=0, feather=24, shade_match=True,
+                   mask=["24", 0]),
+        "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang-outpaint"),
+    }
+    if reference_name:
+        ref = _reference_nodes(graph, reference_name, reference_mp)
+        graph["7"]["inputs"]["images.image2"] = ref
+    return graph
+
 
 def krea_graph(prompt, width, height, seed):
     return {
@@ -89,76 +467,790 @@ def krea_graph(prompt, width, height, seed):
         "9": node("SaveImage", images=["8", 0], filename_prefix="photojanmang"),
     }
 
-def run_graph(graph, timeout=900):
-    pid = post_json("/prompt", {"prompt": graph})["prompt_id"]
-    start = time.time()
-    while time.time() - start < timeout:
-        hist = get_json(f"/history/{pid}")
-        if pid in hist:
-            entry = hist[pid]
-            if entry.get("status", {}).get("status_str") == "error":
-                raise RuntimeError(f"ComfyUI error: {entry['status']}")
-            for out in entry.get("outputs", {}).values():
-                for img in out.get("images", []):
-                    q = urllib.parse.urlencode({"filename": img["filename"],
-                                                "subfolder": img.get("subfolder", ""),
-                                                "type": img.get("type", "output")})
-                    with urllib.request.urlopen(f"{COMFY}/view?{q}", timeout=120) as r:
-                        return r.read(), time.time() - start
-        time.sleep(3)
-    raise TimeoutError("ComfyUI timed out")
+
+STAGE_LABELS = {"20": "writing prompt (Magic Prompt)", "14": "generating",
+                "7": "generating", "15": "decoding", "16": "restoring original pixels",
+                "17": "saving"}
+
+
+def edit_prompt(prompt, meta, has_reference=False):
+    """전체 사진은 그대로 보내되, 지목 영역을 모델에게도 알려준다.
+
+    마스크를 편집기 합성 단계에서만 쓰면 모델은 지목 크기를 모른 채
+    개체를 크게 그려 경계에서 잘린다. Ideogram 캡션의 bbox 규약
+    ([y_min, x_min, y_max, x_max], 0-1000)으로 위치·크기를 같이 준다.
+    """
+    text = prompt.strip()
+    bounds = meta.get("bounds")
+    doc = meta.get("documentBounds")
+    if not meta.get("wholeDocument") and bounds and doc and len(bounds) == 4 and len(doc) == 4:
+        dw = max(1, doc[2] - doc[0])
+        dh = max(1, doc[3] - doc[1])
+        bbox = [
+            round(1000 * (bounds[1] - doc[1]) / dh),
+            round(1000 * (bounds[0] - doc[0]) / dw),
+            round(1000 * (bounds[3] - doc[1]) / dh),
+            round(1000 * (bounds[2] - doc[0]) / dw),
+        ]
+        text += (
+            f" The user marked the region bbox {bbox} "
+            "(0-1000 coordinates, [y_min, x_min, y_max, x_max]). "
+            "Make this one change inside that marked region only, at a natural "
+            "size for the subject, fully contained within the region. "
+            "Do not enlarge, shift, or reshape the face, nose, eyes, hair, or body."
+        )
+    if has_reference and "image2" not in text.lower() and "picture 2" not in text.lower():
+        text += (" The second picture (image2) is a reference image: take the "
+                 "requested object, style, or appearance from image2 and apply "
+                 "it to the first picture.")
+    if "keep " not in text.lower():
+        text += " Keep the character, face, hair, pose, background and composition unchanged."
+    return text
+
+
+def outpaint_prompt(prompt, has_reference=False):
+    text = prompt.strip()
+    if text.lower().startswith("outpaint the image"):
+        result = text
+    elif text:
+        result = f"{OUTPAINT_PROMPT} {text}"
+    else:
+        result = OUTPAINT_PROMPT
+    if has_reference and "image2" not in result.lower():
+        result += " Use the second picture (image2) as the reference for what belongs in the new area."
+    return result
+
+
+# ── PNG 코덱 + 캔버스 준비 (회전·패딩) ───────────────────────────────────────
+# 편집기가 남기는 input.png/mask.png는 8비트 RGB/RGBA 비인터레이스 PNG다.
+# Pillow가 있으면 그걸 쓰고, 없으면 아래 최소 코덱으로 처리한다.
+
+def decode_png(data):
+    """(width, height, channels, bytearray rows) — 8비트 gray/RGB/RGBA만."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos, idat, header = 8, b"", None
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", chunk)
+        elif kind == b"IDAT":
+            idat += chunk
+        pos += 12 + length
+    w, h, depth, color, _, _, interlace = header
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(color)
+    if depth != 8 or channels is None or interlace:
+        raise ValueError(f"unsupported PNG (depth={depth} color={color} interlace={interlace})")
+    raw = zlib.decompress(idat)
+    stride = w * channels
+    out = bytearray(h * stride)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(h):
+        filt = raw[p]
+        line = bytearray(raw[p + 1:p + 1 + stride])
+        p += 1 + stride
+        if filt == 1:
+            for i in range(channels, stride):
+                line[i] = (line[i] + line[i - channels]) & 0xFF
+        elif filt == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif filt == 3:
+            for i in range(stride):
+                left = line[i - channels] if i >= channels else 0
+                line[i] = (line[i] + (left + prev[i]) // 2) & 0xFF
+        elif filt == 4:
+            for i in range(stride):
+                a = line[i - channels] if i >= channels else 0
+                b = prev[i]
+                c = prev[i - channels] if i >= channels else 0
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pred) & 0xFF
+        out[y * stride:(y + 1) * stride] = line
+        prev = line
+    return w, h, channels, out
+
+
+def encode_png(w, h, channels, pixels):
+    color = {1: 0, 3: 2, 4: 6}[channels]
+    stride = w * channels
+    raw = b"".join(b"\x00" + bytes(pixels[y * stride:(y + 1) * stride])
+                   for y in range(h))
+
+    def chunk(kind, payload):
+        return (struct.pack(">I", len(payload)) + kind + payload +
+                struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
+
+    return (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, color, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def _to_rgb(w, h, channels, pixels):
+    if channels == 3:
+        return bytearray(pixels)
+    out = bytearray(w * h * 3)
+    for i in range(w * h):
+        if channels == 1:
+            out[i * 3:i * 3 + 3] = bytes([pixels[i]]) * 3
+        else:  # RGBA/GA: 회색 배경에 합성 (편집기 맥락본과 같은 규약)
+            a = pixels[i * channels + channels - 1] / 255.0
+            for c in range(3):
+                src = pixels[i * channels + min(c, channels - 2)]
+                out[i * 3 + c] = round(src * a + 128 * (1 - a))
+    return out
+
+
+def _resize_rgb(w, h, rgb, nw, nh):
+    if (w, h) == (nw, nh):
+        return bytearray(rgb)
+    out = bytearray(nw * nh * 3)
+    for y in range(nh):
+        sy = min(h - 1, max(0.0, (y + 0.5) * h / nh - 0.5))
+        y0, fy = int(sy), sy - int(sy)
+        y1 = min(h - 1, y0 + 1)
+        for x in range(nw):
+            sx = min(w - 1, max(0.0, (x + 0.5) * w / nw - 0.5))
+            x0, fx = int(sx), sx - int(sx)
+            x1 = min(w - 1, x0 + 1)
+            for c in range(3):
+                top = rgb[(y0 * w + x0) * 3 + c] * (1 - fx) + rgb[(y0 * w + x1) * 3 + c] * fx
+                bot = rgb[(y1 * w + x0) * 3 + c] * (1 - fx) + rgb[(y1 * w + x1) * 3 + c] * fx
+                out[(y * nw + x) * 3 + c] = round(top * (1 - fy) + bot * fy)
+    return out
+
+
+def prepare_canvas(input_png, rotate_deg, pad, megapixels):
+    """회전(확장)+패딩한 회색 캔버스와 새 영역 마스크를 만든다.
+
+    반환: (canvas_png, mask_png, geometry) — geometry는 축소 전 캔버스
+    크기·원본 오프셋이라 편집기가 결과 레이어 위치를 계산할 수 있다.
+    """
+    try:
+        from PIL import Image
+        import io
+        img = Image.open(io.BytesIO(input_png)).convert("RGB")
+        mask = Image.new("L", img.size, 0)
+        if rotate_deg:
+            # PIL rotate는 반시계 방향, expand로 캔버스를 넓힌다.
+            img = img.rotate(rotate_deg, resample=Image.BICUBIC, expand=True,
+                             fillcolor=(128, 128, 128))
+            mask = mask.rotate(rotate_deg, resample=Image.BILINEAR, expand=True,
+                               fillcolor=255)
+        src_w, src_h = img.size
+        left, top, right, bottom = pad
+        canvas = Image.new("RGB", (src_w + left + right, src_h + top + bottom),
+                           (128, 128, 128))
+        canvas.paste(img, (left, top))
+        canvas_mask = Image.new("L", canvas.size, 255)
+        canvas_mask.paste(mask, (left, top))
+        full_w, full_h = canvas.size
+        scale = min(1.0, math.sqrt(megapixels * 1_000_000 / (full_w * full_h)))
+        nw = max(64, round(full_w * scale / 32) * 32)
+        nh = max(64, round(full_h * scale / 32) * 32)
+        if (nw, nh) != canvas.size:
+            canvas = canvas.resize((nw, nh), Image.LANCZOS)
+            canvas_mask = canvas_mask.resize((nw, nh), Image.BILINEAR)
+        buf, mbuf = io.BytesIO(), io.BytesIO()
+        canvas.save(buf, "PNG")
+        canvas_mask.save(mbuf, "PNG")
+        geometry = {"canvasWidth": full_w, "canvasHeight": full_h,
+                    "offsetX": left + (src_w - _orig_w(input_png)) / 2,
+                    "offsetY": top + (src_h - _orig_h(input_png)) / 2,
+                    "rotateDegrees": rotate_deg,
+                    "pad": {"left": left, "top": top, "right": right, "bottom": bottom},
+                    "processedWidth": nw, "processedHeight": nh}
+        return buf.getvalue(), mbuf.getvalue(), geometry
+    except ImportError:
+        return _prepare_canvas_pure(input_png, rotate_deg, pad, megapixels)
+
+
+def _orig_w(png):
+    return (png_size(png) or (0, 0))[0]
+
+
+def _orig_h(png):
+    return (png_size(png) or (0, 0))[1]
+
+
+def _prepare_canvas_pure(input_png, rotate_deg, pad, megapixels):
+    w, h, channels, pixels = decode_png(input_png)
+    rgb = _to_rgb(w, h, channels, pixels)
+    mask = bytearray(w * h)  # 0=원본, 255=새 영역
+    if rotate_deg:
+        rad = math.radians(rotate_deg)
+        cos_r, sin_r = abs(math.cos(rad)), abs(math.sin(rad))
+        nw, nh = round(w * cos_r + h * sin_r), round(w * sin_r + h * cos_r)
+        rotated = bytearray([128]) * (nw * nh * 3)
+        rotated_mask = bytearray([255]) * (nw * nh)
+        cos_a, sin_a = math.cos(-rad), math.sin(-rad)
+        for y in range(nh):
+            for x in range(nw):
+                dx, dy = x - nw / 2, y - nh / 2
+                sx = dx * cos_a - dy * sin_a + w / 2
+                sy = dx * sin_a + dy * cos_a + h / 2
+                if 0 <= sx < w - 1 and 0 <= sy < h - 1:
+                    x0, y0 = int(sx), int(sy)
+                    fx, fy = sx - x0, sy - y0
+                    for c in range(3):
+                        top = rgb[(y0 * w + x0) * 3 + c] * (1 - fx) + rgb[(y0 * w + x0 + 1) * 3 + c] * fx
+                        bot = rgb[((y0 + 1) * w + x0) * 3 + c] * (1 - fx) + rgb[((y0 + 1) * w + x0 + 1) * 3 + c] * fx
+                        rotated[(y * nw + x) * 3 + c] = round(top * (1 - fy) + bot * fy)
+                    rotated_mask[y * nw + x] = 0
+        rgb, mask, w, h = rotated, rotated_mask, nw, nh
+    left, top, right, bottom = pad
+    cw, ch = w + left + right, h + top + bottom
+    canvas = bytearray([128]) * (cw * ch * 3)
+    canvas_mask = bytearray([255]) * (cw * ch)
+    for y in range(h):
+        dst = ((y + top) * cw + left) * 3
+        canvas[dst:dst + w * 3] = rgb[y * w * 3:(y + 1) * w * 3]
+        mdst = (y + top) * cw + left
+        canvas_mask[mdst:mdst + w] = mask[y * w:(y + 1) * w]
+    scale = min(1.0, math.sqrt(megapixels * 1_000_000 / (cw * ch)))
+    nw = max(64, round(cw * scale / 32) * 32)
+    nh = max(64, round(ch * scale / 32) * 32)
+    if (nw, nh) != (cw, ch):
+        canvas = _resize_rgb(cw, ch, canvas, nw, nh)
+        gray = bytearray(nw * nh * 3)
+        for i, v in enumerate(canvas_mask):
+            gray[i * 3:i * 3 + 3] = bytes([v]) * 3
+        shrunk = _resize_rgb(cw, ch, gray, nw, nh)
+        canvas_mask = bytearray(shrunk[i * 3] for i in range(nw * nh))
+    orig = png_size(input_png) or (w, h)
+    geometry = {"canvasWidth": cw, "canvasHeight": ch,
+                "offsetX": left + (w - orig[0]) / 2,
+                "offsetY": top + (h - orig[1]) / 2,
+                "rotateDegrees": rotate_deg,
+                "pad": {"left": left, "top": top, "right": right, "bottom": bottom},
+                "processedWidth": nw, "processedHeight": nh}
+    return encode_png(nw, nh, 3, canvas), encode_png(nw, nh, 1, canvas_mask), geometry
+
+
+# ── 지목 선택·잠금·처리 ──────────────────────────────────────────────────────
+
+class JobError(Exception):
+    pass
+
+
+def list_jobs(exchange):
+    """inbox 지목을 만든 순서대로 (createdAtMs, id). 지시 짝짓기의 기준."""
+    inbox = exchange / "inbox"
+    jobs = []
+    if inbox.is_dir():
+        for d in inbox.iterdir():
+            meta = read_json(d / "job.json") if d.is_dir() else None
+            if meta and meta.get("id"):
+                jobs.append((d, meta))
+    jobs.sort(key=lambda j: (j[1].get("createdAtMs") or 0, j[1]["id"]))
+    return jobs
+
+
+def jpeg_size(data):
+    if data[:2] != b"\xff\xd8":
+        return None
+    pos = 2
+    while pos + 9 < len(data):
+        if data[pos] != 0xFF:
+            pos += 1
+            continue
+        marker = data[pos + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            h, w = struct.unpack(">HH", data[pos + 5:pos + 9])
+            return w, h
+        length = struct.unpack(">H", data[pos + 2:pos + 4])[0]
+        pos += 2 + length
+    return None
+
+
+def find_reference(job_dir, meta):
+    """job에 참조이미지 1개가 있으면 그 파일 경로.
+
+    편집기는 reference.json을 정본으로 남기고(referenceFile 복사본 또는
+    referencePath 원본 경로), job.json에도 같은 필드를 넣는다.
+    """
+    records = [read_json(job_dir / "reference.json") or {}, meta]
+    for record in records:
+        for key in ("referenceFile", "reference_file", "referenceImage", "reference"):
+            name = record.get(key)
+            if isinstance(name, str) and name:
+                path = job_dir / Path(name).name
+                if path.is_file():
+                    return path
+        path_value = record.get("referencePath")
+        if isinstance(path_value, str) and path_value and Path(path_value).is_file():
+            return Path(path_value)
+    for name in REFERENCE_FILES:
+        if (job_dir / name).is_file():
+            return job_dir / name
+    return None
+
+
+LOCK_STALE_MS = 60 * 60 * 1000  # 생성 타임아웃(기본 900초)보다 넉넉히 길게
+
+
+def claim(job_dir, meta):
+    """같은 지목 재처리 금지: 잠금 파일을 원자적으로 잡는다.
+
+    반환: 잠금 토큰. 이미 처리 중이면 JobError. 프로세스가 죽어 남은
+    잠금은 LOCK_STALE_MS가 지나면 자동으로 회수하고, 그 전에는
+    --force-unlock으로 푼다 (상태도 함께 되돌린다).
+    """
+    lock = job_dir / ".processing.lock"
+    token = uuid.uuid4().hex
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            info = read_json(lock) or {}
+            started = info.get("startedAtMs") or 0
+            if started and now_ms() - started > LOCK_STALE_MS:
+                lock.unlink(missing_ok=True)
+                continue  # 죽은 잠금 회수 후 다시 잡는다
+            raise JobError(f"job {meta['id']} is already being processed "
+                           f"(lock: {lock}); refusing to process the same mark twice")
+    with os.fdopen(fd, "w") as f:
+        json.dump({"token": token, "pid": os.getpid(), "startedAtMs": now_ms()}, f)
+    return token
+
+
+def release(job_dir, token):
+    lock = job_dir / ".processing.lock"
+    info = read_json(lock)
+    if info and info.get("token") == token:
+        lock.unlink(missing_ok=True)
+
+
+def parse_pad(args, meta):
+    pad = {"left": 0, "top": 0, "right": 0, "bottom": 0}
+    source = meta.get("outpaint") if isinstance(meta.get("outpaint"), dict) else {}
+    raw = source.get("pad") or meta.get("pad")
+    if isinstance(raw, dict):
+        for k in pad:
+            pad[k] = int(raw.get(k) or 0)
+    elif isinstance(raw, (list, tuple)) and len(raw) == 4:
+        pad = dict(zip(pad, (int(v) for v in raw)))
+    for k in pad:
+        for key in (f"pad{k.capitalize()}", f"pad_{k}"):
+            if meta.get(key) is not None:
+                pad[k] = int(meta[key])
+            if source.get(key) is not None:
+                pad[k] = int(source[key])
+    if args.pad:
+        values = [int(v) for v in args.pad.replace(" ", "").split(",")]
+        if len(values) != 4:
+            raise JobError("--pad must be left,top,right,bottom")
+        pad = dict(zip(pad, values))
+    for k in pad:
+        value = getattr(args, f"pad_{k}")
+        if value is not None:
+            pad[k] = value
+    if any(v < 0 for v in pad.values()):
+        raise JobError("pad values must be >= 0")
+    return pad
+
+
+def job_mode(args, meta, pad, rotate_deg):
+    if args.mode:
+        return args.mode
+    mode = str(meta.get("mode") or meta.get("kind") or meta.get("task") or "").lower()
+    if mode in ("outpaint", "rotate", "expand", "outpainting"):
+        return "outpaint"
+    if rotate_deg or any(pad.values()):
+        return "outpaint"
+    return "generate" if meta.get("blankCanvas") else "edit"
+
+
+def job_rotate(args, meta):
+    if args.rotate is not None:
+        return args.rotate
+    source = meta.get("outpaint") if isinstance(meta.get("outpaint"), dict) else {}
+    for key in ("rotateDegrees", "rotationDegrees", "rotate_degrees", "angle", "rotation"):
+        if meta.get(key) is not None:
+            return float(meta[key])
+        if source.get(key) is not None:
+            return float(source[key])
+    return 0.0
+
+
+def process_one(exchange, job_dir, meta, instruction, label, seed, args,
+                retry=False, queue_position=1, queue_total=1):
+    """지목 1건 처리. 성공 시 result dict, 실패 시 JobError."""
+    job_id = meta["id"]
+    if not job_id or len(job_id) > 120 or not all(
+            c.isalnum() or c in "-_" for c in job_id):
+        raise JobError(f"invalid job id: {job_id!r}")
+    token = None
+    status = None
+    started = False
+    previous_candidate = None
+    try:
+        # 잠금과 상태 확인이 먼저다. 중복 처리 거부는 기존 status.json과
+        # job 상태를 건드리지 않는다.
+        token = claim(job_dir, meta)
+        fresh = read_json(job_dir / "job.json") or meta
+        state = fresh.get("state", "marked")
+        # 잠금을 우리가 잡았으므로 state가 working으로 남아 있으면 죽은
+        # 처리가 남긴 것이다. 다시 집어가는 것이 복구다.
+        if not retry and state not in ("marked", "working"):
+            raise JobError(
+                f"job {job_id} is already '{state}'; the same mark is not "
+                "processed twice. Use --retry for another candidate.")
+        meta = fresh
+        started = True
+        attempt = int(meta.get("attempt") or (1 if state in
+                                              ("done", "imported", "failed") else 0)) + 1
+        # 재시도 후보도 output/<id>에 덮어쓴다. 이전 후보는 이미 레이어로
+        # 가져온 뒤에만 다시 뽑는 흐름이라, 편집기 상태 표시와 맞는다.
+        output_id = job_id
+        out_dir = exchange / "output" / output_id
+        name = layer_name(instruction, label)
+        if attempt > 1:
+            name = f"{name} ({attempt})"
+        status = Status(out_dir, output_id,
+                        {"sourceJobId": job_id, "attempt": attempt, "seed": seed,
+                         "layerName": name, "instruction": instruction,
+                         "documentName": meta.get("documentName", ""),
+                         "queuePosition": queue_position,
+                         "queueTotal": queue_total},
+                        mirrors=[job_dir / "status.json"])
+        # 이전 후보 백업: 재시도가 실패하면 되돌려서 좋은 후보를 잃지 않는다.
+        if (out_dir / "result.png").is_file() and (out_dir / "result.json").is_file():
+            previous_candidate = ((out_dir / "result.png").read_bytes(),
+                                  (out_dir / "result.json").read_bytes())
+        # 편집기가 남긴 재시도 요청은 집어가는 순간 소비한다.
+        (job_dir / "retry.json").unlink(missing_ok=True)
+        # 지시를 먼저 저장한다: 뒤 단계에서 실패해도 편집기 Retry가
+        # 같은 지시로 다시 돌 수 있어야 한다.
+        meta.update({"state": "working", "instruction": instruction,
+                     "startedAtMs": now_ms(), "error": None})
+        write_json_atomic(job_dir / "job.json", meta)
+        pad = parse_pad(args, meta)
+        rotate_deg = job_rotate(args, meta)
+        mode = job_mode(args, meta, pad, rotate_deg)
+        reference_path = find_reference(job_dir, meta)
+        if mode == "generate" and reference_path:
+            raise JobError("reference images are not supported for blank-canvas "
+                           "generation yet; remove the reference or mark a photo")
+        reference_name, reference_mp = None, 1.0
+        if reference_path:
+            ref_bytes = reference_path.read_bytes()
+            size = png_size(ref_bytes) or jpeg_size(ref_bytes)
+            if size:
+                reference_mp = max(0.05, min(1.0, size[0] * size[1] / 1_000_000))
+            status.update(state="working", percent=3, stage="uploading reference image")
+            ext = reference_path.suffix.lower() or ".png"
+            reference_name = upload(ref_bytes, f"{output_id}-reference{ext}")
+
+        meta.update({"state": "working", "instruction": instruction,
+                     "layerName": name, "seed": seed, "attempt": attempt,
+                     "outputId": output_id, "mode": mode, "error": None,
+                     "startedAtMs": now_ms(),
+                     "referenceFile": reference_path.name if reference_path else None,
+                     "referencePath": str(reference_path) if reference_path else None})
+        write_json_atomic(job_dir / "job.json", meta)
+        status.update(state="working", percent=4, stage="preparing")
+
+        input_png = (job_dir / "input.png").read_bytes() \
+            if (job_dir / "input.png").is_file() else b""
+        input_size = png_size(input_png) or (meta.get("contextWidth", 0),
+                                             meta.get("contextHeight", 0))
+        input_mp = input_size[0] * input_size[1] / 1_000_000
+        canvas_geometry = None
+        bounds = meta.get("bounds")
+        if mode == "generate" or (mode == "edit" and meta.get("blankCanvas")):
+            mode = "generate"
+            w = max(512, min(2048, int(meta.get("contextWidth", 1024))))
+            h = max(512, min(2048, int(meta.get("contextHeight", 1024))))
+            graph = krea_graph(instruction, w - w % 32, h - h % 32, seed)
+            prompt = instruction
+            megapixels = None
+        elif mode == "outpaint":
+            prompt = outpaint_prompt(instruction, bool(reference_name))
+            # 워크플로 기본은 1.4MP 캔버스. --megapixels로 올릴 수 있다.
+            megapixels = args.megapixels if args.megapixels else 1.4
+            if rotate_deg or any(pad.values()):
+                if not input_png:
+                    raise JobError(f"job {job_id} has no input.png for outpainting")
+                canvas_png, mask_png, canvas_geometry = prepare_canvas(
+                    input_png, rotate_deg,
+                    (pad["left"], pad["top"], pad["right"], pad["bottom"]),
+                    megapixels)
+                # 결과 레이어가 놓일 문서 좌표 bounds (패딩·회전만큼 넓어진다).
+                doc = meta.get("documentBounds") or [0, 0, input_size[0], input_size[1]]
+                sx = (doc[2] - doc[0]) / max(1, input_size[0])
+                sy = (doc[3] - doc[1]) / max(1, input_size[1])
+                bounds = [round(doc[0] - canvas_geometry["offsetX"] * sx),
+                          round(doc[1] - canvas_geometry["offsetY"] * sy),
+                          round(doc[0] + (canvas_geometry["canvasWidth"]
+                                          - canvas_geometry["offsetX"]) * sx),
+                          round(doc[1] + (canvas_geometry["canvasHeight"]
+                                          - canvas_geometry["offsetY"]) * sy)]
+            else:
+                # 편집기에서 이미 캔버스를 넓힌 경우: 지목 마스크가 새 영역이다.
+                canvas_png = input_png
+                mask_path = job_dir / "mask.png"
+                if not canvas_png or not mask_path.is_file():
+                    raise JobError("outpaint job needs pad/rotate values or a "
+                                   "mask.png marking the new area")
+                mask_png = mask_path.read_bytes()
+                canvas_geometry = {"canvasWidth": input_size[0],
+                                   "canvasHeight": input_size[1],
+                                   "offsetX": 0, "offsetY": 0,
+                                   "rotateDegrees": 0, "pad": pad}
+                bounds = meta.get("documentBounds") or bounds
+            status.update(percent=4, stage="uploading canvas")
+            canvas_name = upload(canvas_png, f"{output_id}-canvas.png")
+            mask_name = upload(mask_png, f"{output_id}-mask.png")
+            graph = outpaint_graph(prompt, canvas_name, mask_name, seed,
+                                   lora_name=args.outpaint_lora,
+                                   reference_name=reference_name,
+                                   reference_mp=reference_mp)
+        else:
+            mode = "edit"
+            if not input_png:
+                raise JobError(f"job {job_id} has no input.png to edit")
+            prompt = edit_prompt(instruction, meta, bool(reference_name))
+            # 확정 설정: 전체 사진 2MP + Auto prompt + Snapback.
+            # --megapixels를 명시할 때만 바꾼다.
+            megapixels = args.megapixels if args.megapixels else 2.0
+            status.update(percent=4, stage="uploading photo")
+            image_name = upload(input_png, f"{output_id}-input.png")
+            graph = ideogram_graph(prompt, image_name, seed,
+                                   megapixels=megapixels,
+                                   reference_name=reference_name,
+                                   reference_mp=reference_mp)
+
+        meta["prompt"] = prompt
+        write_json_atomic(job_dir / "job.json", meta)
+        png, elapsed = run_graph(graph, status, STAGE_LABELS,
+                                 timeout=args.timeout)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "result.png").write_bytes(png)
+        result = {"id": output_id, "sourceJobId": job_id, "state": "done",
+                  "documentName": meta.get("documentName", ""),
+                  "bounds": bounds,
+                  "documentBounds": meta.get("documentBounds"),
+                  # Ideogram 편집은 Snapback 결과 전체가 결과다. 마스크로
+                  # 잘라 얹지 않고, 편집기가 바뀐 부분만 합성한다.
+                  "wholeDocument": True if mode in ("edit", "outpaint")
+                  else bool(meta.get("wholeDocument")),
+                  "blankCanvas": mode == "generate",
+                  "mode": mode, "canvas": canvas_geometry,
+                  "instruction": instruction, "prompt": prompt,
+                  "layerName": name, "seed": seed, "attempt": attempt,
+                  "referenceFile": reference_path.name if reference_path else None,
+                  "megapixels": megapixels,
+                  "agent_name": meta.get("agent_name", "뮤망이"),
+                  "panel_language": meta.get("panel_language", "ko"),
+                  "elapsedSeconds": round(elapsed, 1),
+                  "createdAtMs": now_ms()}
+        write_json_atomic(out_dir / "result.json", result)
+        meta.update({"state": "done", "finishedAtMs": now_ms(), "error": None})
+        write_json_atomic(job_dir / "job.json", meta)
+        status.update(state="done", percent=100, stage="done", error=None)
+        return result
+    except Exception as e:
+        reason = str(e)[:1000]
+        # 재시도 실패 시 이전 후보를 되돌린다. 후보가 살아 있으면
+        # 상태는 done으로 두고 실패 이유는 메시지에 남긴다.
+        if previous_candidate and status:
+            out_dir = exchange / "output" / job_id
+            try:
+                (out_dir / "result.png").write_bytes(previous_candidate[0])
+                (out_dir / "result.json").write_bytes(previous_candidate[1])
+                status.update(state="done", percent=100,
+                              stage=f"retry failed, previous candidate kept: {reason}"[:300],
+                              error=reason)
+                if token and started:
+                    meta.update({"state": "done", "error": reason,
+                                 "finishedAtMs": now_ms()})
+                    write_json_atomic(job_dir / "job.json", meta)
+                raise JobError(reason)
+            except JobError:
+                raise
+            except OSError:
+                pass
+        if status:
+            status.update(state="failed", stage="failed", error=reason)
+        # 실제로 처리를 시작한 경우에만 job 상태를 failed로 바꾼다.
+        # 중복 처리 거부(잠금 실패·이미 done)는 원래 상태를 건드리지 않는다.
+        if token and started:
+            meta.update({"state": "failed", "error": reason,
+                         "finishedAtMs": now_ms()})
+            try:
+                write_json_atomic(job_dir / "job.json", meta)
+            except OSError:
+                pass
+        raise JobError(reason)
+    finally:
+        if token:
+            release(job_dir, token)
+
+
+def load_retry_request(exchange, job_dir, meta, args):
+    """재시도 요청 파일: inbox/<id>/retry.json, output/<id>/retry.json,
+    retry/<id>.json, 또는 --retry-file. {seed, prompt, instruction, label}."""
+    candidates = []
+    if args.retry_file:
+        candidates.append(Path(args.retry_file))
+    candidates += [job_dir / "retry.json",
+                   exchange / "output" / meta["id"] / "retry.json",
+                   exchange / "retry" / f"{meta['id']}.json"]
+    for path in candidates:
+        data = read_json(path)
+        if isinstance(data, dict):
+            return data
+    return {}
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exchange", default=r"D:\muse1\photojanmang")
-    ap.add_argument("--prompt", required=True, help="English instruction, refined by the agent")
-    ap.add_argument("--job", default="", help="mark id; default: oldest marked")
-    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--prompt", action="append", default=[],
+                    help="English instruction, refined by the agent. Repeat "
+                         "to pair instructions with marks in order (oldest first).")
+    ap.add_argument("--label", action="append", default=[],
+                    help="User's own words for the layer name, paired with --prompt")
+    ap.add_argument("--prompts-file", default="",
+                    help="JSON list of strings/{prompt,label} or one instruction per line")
+    ap.add_argument("--job", action="append", default=[],
+                    help="mark id; repeat to pair with --prompt. Default: oldest marked")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="default 42; for --retry, previous seed + attempt")
+    ap.add_argument("--retry", action="store_true",
+                    help="draw another candidate for a finished/failed mark with a new seed")
+    ap.add_argument("--retry-file", default="",
+                    help="retry request JSON ({seed, prompt, instruction, label})")
+    ap.add_argument("--mode", choices=["edit", "generate", "outpaint"], default="")
+    ap.add_argument("--rotate", type=float, default=None, help="degrees, outpaint mode")
+    ap.add_argument("--pad", default="", help="left,top,right,bottom pixels, outpaint mode")
+    for side in ("left", "top", "right", "bottom"):
+        ap.add_argument(f"--pad-{side}", type=int, default=None)
+    ap.add_argument("--megapixels", type=float, default=0,
+                    help="processing size; 0 = default (edit 2MP, outpaint 1.4MP)")
+    ap.add_argument("--outpaint-lora", default="",
+                    help="Outpaint LoRA filename as ComfyUI lists it")
+    ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--force-unlock", action="store_true",
+                    help="remove a stale processing lock for --job before running")
     args = ap.parse_args()
     exchange = Path(args.exchange)
-    inbox = exchange / "inbox"
-    jobs = []
-    for d in sorted(inbox.iterdir()) if inbox.is_dir() else []:
-        jf = d / "job.json"
-        if jf.is_file():
-            meta = json.loads(jf.read_text(encoding="utf-8-sig"))
-            if meta.get("state") == "marked":
-                jobs.append((d, meta))
+
+    prompts = list(args.prompt)
+    labels = list(args.label)
+    if args.prompts_file:
+        text = Path(args.prompts_file).read_text(encoding="utf-8-sig")
+        try:
+            data = json.loads(text)
+            items = data if isinstance(data, list) else [data]
+        except json.JSONDecodeError:
+            items = [line for line in text.splitlines() if line.strip()]
+        for item in items:
+            if isinstance(item, dict):
+                prompts.append(item.get("prompt") or item.get("instruction") or "")
+                labels.append(item.get("label") or item.get("instruction") or "")
+            else:
+                prompts.append(str(item))
+                labels.append("")
+
+    jobs = list_jobs(exchange)
+    by_id = {meta["id"]: (d, meta) for d, meta in jobs}
+    if args.force_unlock:
+        for job_id in args.job:
+            if job_id in by_id:
+                job_dir, meta = by_id[job_id]
+                (job_dir / ".processing.lock").unlink(missing_ok=True)
+                # 죽은 처리가 남긴 working 상태도 되돌려야 다시 집어간다.
+                if meta.get("state") == "working":
+                    meta["state"] = "marked"
+                    meta["error"] = None
+                    write_json_atomic(job_dir / "job.json", meta)
+
+    # 지시 짝 맞추기: 명시한 job 순서, 아니면 오래된 지목부터 지시 순서대로.
     if args.job:
-        jobs = [j for j in jobs if j[1]["id"] == args.job]
-    if not jobs:
-        print("no marked job"); return 1
-    job_dir, meta = jobs[0]
-    meta["state"] = "working"
-    (job_dir / "job.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        prompt = args.prompt.strip()
-        if meta.get("blankCanvas"):
-            w = max(512, min(2048, int(meta.get("contextWidth", 1024))))
-            h = max(512, min(2048, int(meta.get("contextHeight", 1024))))
-            graph = krea_graph(prompt, w - w % 32, h - h % 32, args.seed)
+        selected = []
+        for job_id in args.job:
+            if job_id not in by_id:
+                print(json.dumps({"jobId": job_id, "state": "failed",
+                                  "error": "no such mark"}, ensure_ascii=False))
+                return 1
+            selected.append(by_id[job_id])
+    elif args.retry:
+        done = [j for j in jobs if j[1].get("state") in ("done", "imported", "failed")]
+        selected = done[-1:]  # 가장 최근에 끝난 지목의 다른 후보
+    else:
+        selected = [j for j in jobs if j[1].get("state") == "marked"]
+    if not selected:
+        print("no marked job" if not args.retry else "no finished job to retry")
+        return 1
+    count = max(len(prompts), 1) if not args.retry else 1
+    if args.job:
+        count = len(selected)
+    selected = selected[:count]
+    if len(prompts) > len(selected):
+        # 짝이 안 맞는 지시를 조용히 버리면 지시 누락을 모른다. 중단한다.
+        print(json.dumps({"state": "failed",
+                          "error": f"only {len(selected)} mark(s) for "
+                                   f"{len(prompts)} instruction(s); "
+                                   "extra instructions would be unpaired"},
+                         ensure_ascii=False))
+        return 1
+
+    failures = 0
+    for index, (job_dir, meta) in enumerate(selected):
+        # 편집기 Retry 버튼은 retry.json을 남기고 state를 marked로 되돌린다.
+        retry_requested = (job_dir / "retry.json").is_file()
+        effective_retry = args.retry or retry_requested
+        retry_req = load_retry_request(exchange, job_dir, meta, args) \
+            if (effective_retry or args.retry_file) else {}
+        instruction = (prompts[index] if index < len(prompts) else "") or \
+            retry_req.get("prompt") or retry_req.get("instruction") or \
+            (meta.get("instruction") if effective_retry else "") or ""
+        label = (labels[index] if index < len(labels) else "") or \
+            retry_req.get("label") or ""
+        if not instruction.strip():
+            # 편집기에도 이유가 보이게 상태 파일에 남긴다. job은 marked로
+            # 둬서 지시가 오면 그대로 집어간다.
+            reason = "no instruction (--prompt) for this mark"
+            out_dir = exchange / "output" / meta["id"]
+            try:
+                Status(out_dir, meta["id"],
+                       {"documentName": meta.get("documentName", "")},
+                       mirrors=[job_dir / "status.json"]).update(
+                           state="failed", stage="failed", error=reason)
+            except Exception:
+                pass
+            print(json.dumps({"jobId": meta["id"], "state": "failed",
+                              "error": reason}, ensure_ascii=False))
+            failures += 1
+            continue
+        if args.seed is not None:
+            seed = args.seed + index
+        elif retry_req.get("seed") is not None:
+            seed = int(retry_req["seed"])
+        elif effective_retry:
+            # 다른 후보: 이전 시드에서 바꿔 뽑는다.
+            seed = int(meta.get("seed") or 42) + int(meta.get("attempt") or 1)
         else:
-            if "keep " not in prompt.lower():
-                prompt += ". Keep the character, face, hair, pose, background and composition unchanged."
-            name = upload((job_dir / "input.png").read_bytes(), f"{meta['id']}-input.png")
-            graph = moss_graph(prompt, name, args.seed)
-        png, elapsed = run_graph(graph)
-    except Exception as e:
-        meta["state"] = "failed"
-        (job_dir / "job.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"failed: {e}"); return 1
-    out = exchange / "output" / meta["id"]
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "result.png").write_bytes(png)
-    result = {"id": meta["id"], "state": "done", "documentName": meta.get("documentName", ""),
-              "bounds": meta.get("bounds"), "wholeDocument": bool(meta.get("wholeDocument")),
-              "prompt": prompt, "agent_name": meta.get("agent_name", "뮤망이"),
-              "panel_language": meta.get("panel_language", "ko"), "elapsedSeconds": round(elapsed, 1)}
-    (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    meta["state"] = "done"
-    (job_dir / "job.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps(result, ensure_ascii=False))
-    return 0
+            seed = 42 + index
+        try:
+            result = process_one(exchange, job_dir, meta, instruction.strip(),
+                                 label, seed, args, retry=effective_retry,
+                                 queue_position=index + 1,
+                                 queue_total=len(selected))
+            print(json.dumps(result, ensure_ascii=False))
+        except JobError as e:
+            failures += 1
+            print(json.dumps({"jobId": meta["id"], "state": "failed",
+                              "error": str(e)}, ensure_ascii=False))
+    return 1 if failures else 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

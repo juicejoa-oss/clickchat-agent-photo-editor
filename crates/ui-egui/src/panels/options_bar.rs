@@ -173,14 +173,21 @@ fn right_end(ui: &mut egui::Ui, searching: bool, workspaces: &[Entry<crate::work
             ends.push(end);
         }
     };
+    // Tooltips for these top-right icons are drawn by `agent_strip` (left-below
+    // the button): the framework tooltip would slide under the Muse webview
+    // strip, a native child window that covers it.
     let tip = tl!("Search for tools, help, and more");
-    let search = IconButton::new(IconId::new("search")).label(tip.to_owned()).tooltip(tip).selected(searching).show(ui);
+    let search = IconButton::new(IconId::new("search")).label(tip.to_owned()).selected(searching).show(ui);
+    crate::agent_strip::register_tip(ui.ctx(), search.response.rect, tip);
+
     if search.clicked() {
         send(RightEnd::Search);
     }
     // One button with its arrow: a press on either opens the menu.
     let tip = tl!("Choose a Workspace");
-    let switcher = IconButton::new(IconId::new("app_window")).label(tip.to_owned()).tooltip(tip).popup(PopupKind::Menu).popup_mark(PopupMark::Menu).show(ui);
+    let switcher = IconButton::new(IconId::new("app_window")).label(tip.to_owned()).popup(PopupKind::Menu).popup_mark(PopupMark::Menu).show(ui);
+    crate::agent_strip::register_tip(ui.ctx(), switcher.response.rect, tip);
+
     if let Some(pick) = Menu::new(tip.to_owned()).opened_by(&switcher.response, Trigger::Press).align(Align::End).pick(ui, workspaces).picked {
         send(RightEnd::Workspace(pick));
     }
@@ -198,7 +205,9 @@ fn run_menu_command(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str) {
 fn share_button(ui: &mut egui::Ui, enabled: bool, clicked: &mut bool) {
     ui.add_enabled_ui(enabled, |ui| {
         let label = "Share";
-        let share = ToggleButton::new(tl!(label), Bind::given(false)).icon(IconId::new("share")).icon_only().tooltip(tl!(label).to_owned()).show(ui);
+        let share = ToggleButton::new(tl!(label), Bind::given(false)).icon(IconId::new("share")).icon_only().show(ui);
+        crate::agent_strip::register_tip(ui.ctx(), share.response.rect, tl!(label));
+
         if share.value().is_some() {
             *clicked = true;
         }

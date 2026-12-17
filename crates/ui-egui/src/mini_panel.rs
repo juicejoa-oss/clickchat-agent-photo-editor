@@ -70,8 +70,9 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
     // 미니패널: 창 전체를 덮는 큐 상태 패널.
     let jobs: Vec<_> = app.session.jobs_with_recent().into_iter().filter(|job| job.command == "edit.aiFill").collect();
-    let marks = photocraft_engine::ai_queue::list_marks();
-    let waiting = jobs.iter().filter(|job| job.state == "running" && job.progress <= 0.2).count() + marks.iter().filter(|m| m.state == "marked").count();
+    let marks = crate::agent_status::list_jobs();
+    let waiting = jobs.iter().filter(|job| job.state == "running" && job.progress <= 0.2).count()
+        + marks.iter().filter(|m| matches!(m.state.as_str(), "marked" | "queued")).count();
     let running = jobs.iter().filter(|job| job.state == "running" && job.progress > 0.2).count() + marks.iter().filter(|m| m.state == "working").count();
     let done = jobs.iter().filter(|job| job.state == "done").count() + marks.iter().filter(|m| matches!(m.state.as_str(), "done" | "imported")).count();
     let failed = jobs.iter().filter(|job| job.state == "failed").count() + marks.iter().filter(|m| m.state == "failed").count();
@@ -111,11 +112,39 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                 ui.label(&job.label);
             });
         }
+        let error_color = panel.visuals().error_fg_color;
+        let mut retry: Option<String> = None;
         for mark in marks.iter().rev().take(5) {
             panel.horizontal(|ui| {
                 ui.label(egui::RichText::new(&mark.state).weak());
                 ui.label(&mark.document_name);
+                if mark.is_active() {
+                    ui.label(format!("{:.0}%", mark.percent()));
+                }
+                if let (Some(pos), Some(total)) = (mark.queue_position, mark.queue_total)
+                    && mark.is_active()
+                {
+                    ui.label(egui::RichText::new(format!("({pos}/{total})")).weak());
+                }
+                if mark.state == "failed" && ui.small_button("Retry").clicked() {
+                    retry = Some(mark.id.clone());
+                }
             });
+            if mark.state == "working" {
+                let text = match &mark.message {
+                    Some(message) => format!("{:.0}%  {message}", mark.percent()),
+                    None => format!("{:.0}%", mark.percent()),
+                };
+                panel.add(egui::ProgressBar::new(mark.percent() / 100.0).desired_width(screen.width() - 32.0).text(text));
+            }
+            if let Some(error) = &mark.error
+                && mark.state == "failed"
+            {
+                panel.label(egui::RichText::new(error).color(error_color));
+            }
+        }
+        if let Some(id) = retry {
+            let _ = crate::agent_status::request_retry(&id);
         }
         if jobs.is_empty() && marks.is_empty() {
             panel.label(crate::i18n::t2("No marks yet.", "아직 지목한 영역이 없어요."));
