@@ -561,7 +561,7 @@ fn render_context(doc: &Document, whole_document: bool) -> Result<(Vec<u8>, Vec<
 
 /// 지목 체크: 선택 영역(없으면 전체 문서)을 에이전트 inbox에 남긴다.
 /// 지시는 여기서 받지 않는다. 에이전트에게 채팅으로 넣는다.
-pub(super) fn mark_for_agent(s: &mut Session, _params: &Value) -> Result<Value> {
+pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
     available(s).map_err(EngineError::Other)?;
     let st = s.active().ok_or(EngineError::NoDocument)?;
     let doc = &st.doc;
@@ -586,6 +586,11 @@ pub(super) fn mark_for_agent(s: &mut Session, _params: &Value) -> Result<Value> 
         "documentBounds": [doc.bounds().x0, doc.bounds().y0, doc.bounds().x1, doc.bounds().y1],
         "wholeDocument": whole_document,
         "blankCanvas": whole_document && is_blank_canvas(doc),
+        // 에이전트 이름은 본문 필드로 (한국어 이름은 HTTP 헤더에 못 넣는다).
+        "agentName": params["agentName"].as_str().unwrap_or("뮤망이"),
+        "agent_name": params["agentName"].as_str().unwrap_or("뮤망이"),
+        "panelLanguage": params["panelLanguage"].as_str().unwrap_or("ko"),
+        "panel_language": params["panelLanguage"].as_str().unwrap_or("ko"),
         "contextWidth": width,
         "contextHeight": height,
         "createdAtMs": now.as_millis() as u64,

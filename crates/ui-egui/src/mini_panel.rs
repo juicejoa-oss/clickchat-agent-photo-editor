@@ -46,6 +46,10 @@ pub fn toggle(ctx: &egui::Context) {
     }
 }
 
+pub fn is_active(ctx: &egui::Context) -> bool {
+    state(ctx).lock().map(|st| st.active == Some(true)).unwrap_or(false)
+}
+
 /// 매 프레임 호출한다.
 pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();

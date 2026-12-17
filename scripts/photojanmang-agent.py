@@ -152,7 +152,8 @@ def main():
     (out / "result.png").write_bytes(png)
     result = {"id": meta["id"], "state": "done", "documentName": meta.get("documentName", ""),
               "bounds": meta.get("bounds"), "wholeDocument": bool(meta.get("wholeDocument")),
-              "prompt": prompt, "elapsedSeconds": round(elapsed, 1)}
+              "prompt": prompt, "agent_name": meta.get("agent_name", "뮤망이"),
+              "panel_language": meta.get("panel_language", "ko"), "elapsedSeconds": round(elapsed, 1)}
     (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     meta["state"] = "done"
     (job_dir / "job.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")

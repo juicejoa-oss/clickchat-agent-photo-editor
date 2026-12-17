@@ -265,9 +265,6 @@ impl PhotocraftApp {
                 self.standard_maximized = maximized;
             }
         }
-        // 오른쪽 Muse 패널 (도킹). 왼쪽 아래 떠다니는 칩은 두지 않는다.
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::muse_panel::show(ui);
         // The body is the dock layout whose canvas panel draws the document area, or Home.
         AppShell::new(WindowKey::main())
             .window_title(window_title)
@@ -281,20 +278,32 @@ impl PhotocraftApp {
             .options_bar_layout(|app| Some(panels::region_versions::options_bar_layout(app)))
             .status(shell_status, |app| Some(panels::region_versions::status_bar(app)), |ui, _cx, app| panels::status_bar(app, ui))
             .body(|ui, cx, app| {
-                // The body runs every pass; the dock's columns and the document area replay while their versions hold.
-                canvas::document_area::each_pass(app, ui.ctx());
-                if home {
-                    canvas::document_area(app, ui);
-                } else {
-                    // Shift+Tab hides the panels and keeps the tools: the toolbar is a panel of the dock.
-                    let panels_hidden = cx.shell().is_some_and(|shell| shell.panels_hidden());
-                    crate::panel_docking::show(app, ui, panels_hidden);
-                }
-                notices::show(app, ui);
-                smart_svg_ui::host(app, &ui.ctx().clone());
+                // 오른쪽 Muse 웹뷰 스트립 예약: 본문만 줄고 헤더·상태바는 전체 너비.
+                let panels_hidden = cx.shell().is_some_and(|shell| shell.panels_hidden());
+                let mut run = |ui: &mut egui::Ui| {
+                    canvas::document_area::each_pass(app, ui.ctx());
+                    if home {
+                        canvas::document_area(app, ui);
+                    } else {
+                        crate::panel_docking::show(app, ui, panels_hidden);
+                    }
+                    notices::show(app, ui);
+                    smart_svg_ui::host(app, &ui.ctx().clone());
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::muse_panel::with_body(ui, &mut run);
+                #[cfg(target_arch = "wasm32")]
+                run(ui);
             })
             .show(ui, self);
         self.ui.view.screen_mode = mode;
+        // 웹뷰는 미니창·모달 다이얼로그 동안만 숨긴다 (팝업은 위치 제한 우선).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let hide = crate::mini_panel::is_active(&ctx) || !self.framework.dialogs.open_dialogs().is_empty();
+            crate::muse_panel::show(ui, hide);
+            crate::muse_panel::auto_import(self, &ctx);
+        }
         // The Properties Reset session starts anew once the panel was not shown (`properties_hidden`).
         // Home shows no dock, so no Properties panel either.
         if home || !crate::panel_docking::is_front(self, "properties") {

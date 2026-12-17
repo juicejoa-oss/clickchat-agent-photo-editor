@@ -45,7 +45,7 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         },
     );
     if mark_clicked.get() {
-        match crate::menus::invoke(app, ui.ctx(), "edit.markForAgent", serde_json::json!({})) {
+        match crate::menus::invoke(app, ui.ctx(), "edit.markForAgent", serde_json::json!({"agentName": "뮤망이", "panelLanguage": crate::i18n::current().code()})) {
             Ok(_) => {
                 app.ui.status = crate::i18n::t2("Marked. Tell Muse what to do in the chat.", "지목했어요. 뮤즈에게 채팅으로 지시를 넣어 주세요.").into();
                 app.ui.status_error = false;

@@ -1,12 +1,25 @@
-//! 오른쪽 Muse 패널: muse.ai 내장 웹뷰(Windows WebView2 자식 창)와
-//! 웹뷰 사용자 데이터 폴더를 영속시켜 로그인 유지.
-//! 지시는 여기서 채팅으로 넣는다. 편집기에는 입력창·AI 설정이 없다.
+//! 오른쪽 Muse 웹뷰 스트립 (WEBVIEW_SPEC.md 규격).
+//!
+//! - 기본 꺼짐. 헤더 Muse 버튼으로만 켜고 끈다.
+//! - 오른쪽 스트립 너비 = 창 너비 28% (340~460px), 헤더 아래~상태바 위.
+//!   본문만 스트립만큼 줄고 헤더·상태바는 전체 너비를 유지한다.
+//! - bounds/visible은 변경 시에만 적용한다 (매 프레임 재적용 금지:
+//!   웹페이지가 키보드 포커스를 계속 되가져간다).
+//! - 미니창에는 웹뷰 없음. 다이얼로그가 열려 있는 동안만 숨긴다(차선).
+//!   팝업·툴팁은 위치 제한이 우선이며 GUI 확인 항목이다.
+//! - 지시는 여기서 채팅으로 넣는다. 편집기에는 입력창·AI 설정이 없다.
 
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct PanelState {
     open: bool,
+    /// 본문이 예약해 둔 스트립 영역 (헤더 아래~상태바 위).
+    strip: Option<egui::Rect>,
+    last_rect: Option<egui::Rect>,
+    last_visible: bool,
+    last_dark: Option<bool>,
+    last_import_check: f64,
 }
 
 fn state(ctx: &egui::Context) -> Arc<Mutex<PanelState>> {
@@ -17,11 +30,45 @@ pub fn toggle(ctx: &egui::Context) {
     let shared = state(ctx);
     if let Ok(mut st) = shared.lock() {
         st.open = !st.open;
+        if !st.open {
+            // 닫으면 키보드 포커스를 편집기로 돌려준다.
+            sync_webview(None, false, true);
+            st.last_visible = false;
+        }
     }
 }
 
 pub fn is_open(ctx: &egui::Context) -> bool {
     state(ctx).lock().map(|st| st.open).unwrap_or(false)
+}
+
+/// 스트립 너비: 창 너비의 28%, 340~460px 제한.
+pub fn strip_width(window_width: f32) -> f32 {
+    (window_width * 0.28).clamp(340.0, 460.0)
+}
+
+/// 본문 영역에서 오른쪽 스트립을 예약하고 본문을 그만큼 줄여 실행한다.
+/// 헤더·상태바는 본문 밖이라 전체 너비를 유지한다.
+pub fn with_body<R>(ui: &mut egui::Ui, run: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let ctx = ui.ctx().clone();
+    let shared = state(&ctx);
+    let open = shared.lock().map(|st| st.open).unwrap_or(false);
+    if !open {
+        if let Ok(mut st) = shared.lock() {
+            st.strip = None;
+        }
+        return run(ui);
+    }
+    let full = ui.max_rect();
+    let width = strip_width(ctx.content_rect().width()).min(full.width() * 0.5);
+    let strip = egui::Rect::from_min_max(egui::pos2(full.right() - width, full.top()), full.max);
+    if let Ok(mut st) = shared.lock() {
+        st.strip = Some(strip);
+    }
+    let body = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - width, full.bottom()));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(*ui.layout()));
+    child.set_clip_rect(body);
+    run(&mut child)
 }
 
 /// 편집기 메인 창 HWND. 앱 시작 때 한 번 등록한다 (Windows 웹뷰 부모 창).
@@ -37,15 +84,18 @@ thread_local! {
 }
 
 fn webview_data_dir() -> std::path::PathBuf {
-    if let Some(appdata) = std::env::var_os("APPDATA").filter(|a| !a.is_empty()) {
-        return std::path::PathBuf::from(appdata).join("Photocraft").join("muse-webview");
+    // 규격: %LOCALAPPDATA%\<앱 이름>\ 아래 (로그인 유지).
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|a| !a.is_empty()) {
+        return std::path::PathBuf::from(local).join("PhotoJanMang").join("webview");
     }
-    std::env::temp_dir().join("photojanmang-muse-webview")
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|a| !a.is_empty()) {
+        return std::path::PathBuf::from(appdata).join("PhotoJanMang").join("webview");
+    }
+    std::env::temp_dir().join("photojanmang-webview")
 }
 
-/// 패널 안 `rect`(논리 좌표)에 웹뷰를 맞춘다. 처음 열릴 때 만들고,
-/// 이후에는 위치·크기·표시만 갱신한다. 오류 문구가 있으면 돌려준다.
-fn sync_webview(rect: egui::Rect, visible: bool) -> Option<String> {
+/// 웹뷰를 `rect`에 맞춘다. 호출 쪽에서 변경 시에만 부른다.
+fn sync_webview(rect: Option<egui::Rect>, visible: bool, dark: bool) -> Option<String> {
     WEBVIEW.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() && visible {
@@ -53,23 +103,30 @@ fn sync_webview(rect: egui::Rect, visible: bool) -> Option<String> {
             if hwnd == 0 {
                 return Some(crate::i18n::t2("Embedded webview is not ready yet.", "내장 웹뷰가 아직 준비되지 않았어요.").to_owned());
             }
+            let rect = rect.unwrap_or(egui::Rect::NOTHING);
             *slot = Some(photocraft_muse_webview::MuseWebView::new(
                 hwnd,
                 webview_data_dir(),
                 photocraft_muse_webview::ViewRect { x: rect.min.x, y: rect.min.y, width: rect.width(), height: rect.height() },
+                dark,
             ));
         }
         let view = slot.as_ref()?;
         if visible {
-            view.set_bounds(photocraft_muse_webview::ViewRect { x: rect.min.x, y: rect.min.y, width: rect.width(), height: rect.height() });
+            if let Some(rect) = rect {
+                view.set_bounds(photocraft_muse_webview::ViewRect { x: rect.min.x, y: rect.min.y, width: rect.width(), height: rect.height() });
+            }
+            view.set_dark(dark);
         }
         view.set_visible(visible);
+        if !visible {
+            view.focus_parent();
+        }
         view.error().map(str::to_owned)
     })
 }
 
 fn open_muse_window() {
-    // 웹뷰를 띄우지 못했을 때의 예비 경로: Edge 앱 모드(없으면 기본 브라우저).
     #[cfg(windows)]
     {
         let spawned = std::process::Command::new("msedge").args(["--app=https://muse.ai"]).spawn().is_ok();
@@ -84,41 +141,82 @@ fn open_muse_window() {
     }
 }
 
-pub fn show(ui: &mut egui::Ui) {
+/// 스트립을 그린다. `hide`는 미니창·다이얼로그처럼 웹뷰를 숨겨야 할 때.
+/// 숨김으로 처리하는 목록: 미니창, 모달 다이얼로그. 팝업·툴팁은 위치
+/// 제한이 우선이라 여기서 숨기지 않는다 (GUI 확인 항목).
+pub fn show(ui: &mut egui::Ui, hide: bool) {
     let ctx = ui.ctx().clone();
     let shared = state(&ctx);
-    let open = shared.lock().map(|st| st.open).unwrap_or(false);
-    if !open {
-        sync_webview(egui::Rect::NOTHING, false);
+    let dark = ui.visuals().dark_mode;
+    let (open, strip, last_rect, last_visible, last_dark) = {
+        let Ok(st) = shared.lock() else { return };
+        (st.open, st.strip, st.last_rect, st.last_visible, st.last_dark)
+    };
+    let visible = open && !hide && strip.is_some();
+    // 변경 시에만 bounds/visible 적용 (매 프레임 재적용 금지).
+    if visible != last_visible || (visible && (strip != last_rect || last_dark != Some(dark))) {
+        let error = sync_webview(strip, visible, dark);
+        if let Ok(mut st) = shared.lock() {
+            st.last_visible = visible;
+            st.last_rect = strip;
+            st.last_dark = Some(dark);
+        }
+        if let Some(error) = error
+            && let Some(strip) = strip
+        {
+            egui::Area::new(egui::Id::unique("photojanmang-muse-error"))
+                .fixed_pos(strip.min + egui::vec2(12.0, 12.0))
+                .show(&ctx, |ui| {
+                    ui.set_max_width(strip.width() - 24.0);
+                    ui.label(egui::RichText::new(error).color(ui.visuals().error_fg_color));
+                    if ui.button(crate::i18n::t2("Open Muse in a browser", "브라우저에서 Muse 열기")).clicked() {
+                        open_muse_window();
+                    }
+                });
+        }
+    }
+    if visible {
+        if let Some(strip) = strip {
+            // 스트립 배경을 편집기 외관에 맞춘다 (웹뷰가 덮기 전 빈틈 방지).
+            let bg = if dark { egui::Color32::from_rgb(0x18, 0x18, 0x18) } else { egui::Color32::from_rgb(0xF5, 0xF5, 0xF5) };
+            ui.painter().rect_filled(strip, 0.0, bg);
+        }
+    }
+}
+
+/// 결과가 도착하면 자동 적용한다 (미리보기 게이트 없음, Ctrl+Z 가능).
+/// 로컬 파일 확인이라 토큰 비용이 없고, 에이전트 상시 감시와는 다르다.
+pub fn auto_import(app: &mut crate::PhotocraftApp, ctx: &egui::Context) {
+    let shared = state(ctx);
+    let now = ctx.input(|i| i.time);
+    {
+        let Ok(mut st) = shared.lock() else { return };
+        if now - st.last_import_check < 2.0 {
+            return;
+        }
+        st.last_import_check = now;
+    }
+    if app.session.active().is_none() {
         return;
     }
-    let screen = ctx.content_rect();
-    egui::Window::new("Muse")
-        .id(egui::Id::unique("photojanmang-muse-panel"))
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(0.0, 0.0))
-        .default_width(360.0)
-        .min_width(280.0)
-        .max_width(560.0)
-        .default_height(screen.height())
-        .resizable(true)
-        .title_bar(false)
-        .show(&ctx, |ui| {
-            let Ok(mut st) = shared.lock() else { return };
-            ui.horizontal(|ui| {
-                ui.heading("Muse");
-                if ui.small_button("✕").clicked() {
-                    st.open = false;
-                }
-            });
-            // muse.ai 내장 웹뷰 자리. 실제 WebView2 자식 창이 이 영역에 겹쳐 뜬다.
-            let web_height = (screen.height() - 64.0).max(280.0);
-            let (web_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), web_height), egui::Sense::hover());
-            let web_error = sync_webview(web_rect, st.open);
-            if let Some(error) = web_error {
-                ui.label(egui::RichText::new(error).color(ui.visuals().error_fg_color));
-                if ui.button(crate::i18n::t2("Open Muse in a window instead", "대신 창으로 Muse 열기")).clicked() {
-                    open_muse_window();
-                }
-            }
-        });
+    let has_done = photocraft_engine::ai_queue::list_marks().iter().any(|m| m.state == "done");
+    if !has_done {
+        return;
+    }
+    if crate::menus::invoke(app, ctx, "edit.importAgentResult", serde_json::json!({})).is_ok() {
+        app.ui.status = crate::i18n::t2("Muse result applied. Ctrl+Z to undo.", "뮤즈 결과를 적용했어요. Ctrl+Z로 되돌릴 수 있어요.").into();
+        app.ui.status_error = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_width;
+
+    #[test]
+    fn strip_is_28_percent_clamped() {
+        assert_eq!(strip_width(1920.0), 460.0);
+        assert_eq!(strip_width(1400.0), 392.0);
+        assert_eq!(strip_width(1000.0), 340.0);
+    }
 }
