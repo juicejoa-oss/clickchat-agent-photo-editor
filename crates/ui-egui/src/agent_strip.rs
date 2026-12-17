@@ -24,11 +24,13 @@ pub const STRIP_WIDTH: f32 = 76.0;
 struct StripState {
     /// 지목한 문서 (id, 경로). 활성 문서가 이것과 달라지면 Marked 표시를 끈다.
     marked_doc: Option<(u64, Option<String>)>,
-    /// 끌어다 넣은 참조이미지 경로. 지목할 때 job에 포함된다.
-    reference: Option<PathBuf>,
+    /// 참조이미지 슬롯 4개 (image1..image4): (파일 이름, 바이트).
+    references: [Option<(String, Vec<u8>)>; 4],
     reference_open: bool,
-    /// 참조 패널의 드롭 영역 (프레임 시작 시 드롭 가로채기가 쓴다).
-    reference_rect: Option<egui::Rect>,
+    /// 참조 패널 슬롯들의 드롭 영역 (프레임 시작 시 드롭 가로채기가 쓴다).
+    reference_rects: [Option<egui::Rect>; 4],
+    /// 말풍선 모드: 켜고 지목하면 선택 영역이 말풍선 자리·크기가 된다.
+    speech_armed: bool,
     /// 등록된 호버 툴팁 (버튼 rect, 문구). 매 프레임 다시 등록된다.
     tips: Vec<(egui::Rect, String)>,
 }
@@ -85,11 +87,11 @@ pub fn take_reference_drop(ctx: &egui::Context, pos: Option<egui::Pos2>, paths: 
     if !st.reference_open {
         return false;
     }
-    let (Some(rect), Some(pos), Some(path)) = (st.reference_rect, pos, paths.first()) else { return false };
-    if !rect.contains(pos) {
-        return false;
-    }
-    st.reference = Some(path.clone());
+    let (Some(pos), Some(path)) = (pos, paths.first()) else { return false };
+    let Some(slot) = st.reference_rects.iter().position(|r| r.is_some_and(|r| r.contains(pos))) else { return false };
+    let Ok(bytes) = std::fs::read(path) else { return false };
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reference.png".into());
+    st.references[slot] = Some((name, bytes));
     true
 }
 
@@ -140,13 +142,23 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     match crate::menus::invoke(app, ctx, "edit.markForAgent", serde_json::json!({"agentName": "뮤망이", "panelLanguage": crate::i18n::current().code()})) {
         Ok(out) => {
             let shared = state(ctx);
-            let reference = shared.lock().ok().and_then(|st| st.reference.clone());
+            let (references, speech) = shared.lock().map(|st| (st.references.clone(), st.speech_armed)).unwrap_or_default();
             let mut note = String::new();
-            if let (Some(reference), Some(job_id)) = (reference, out.get("jobId").and_then(serde_json::Value::as_str)) {
-                match crate::agent_status::attach_reference(job_id, &reference) {
-                    Ok(()) => note = " Reference image attached.".into(),
-                    Err(e) => note = format!(" Reference image could not be attached: {e}"),
+            if let Some(job_id) = out.get("jobId").and_then(serde_json::Value::as_str) {
+                match crate::agent_status::attach_references(job_id, &references) {
+                    Ok(n) if n > 0 => note += &format!(" {n} reference image(s) attached."),
+                    Ok(_) => {}
+                    Err(e) => note += &format!(" Reference images could not be attached: {e}"),
                 }
+                if speech {
+                    match crate::agent_status::attach_speech(job_id) {
+                        Ok(()) => note += " Speech bubble marked: give the line in the chat.",
+                        Err(e) => note += &format!(" Speech bubble could not be marked: {e}"),
+                    }
+                }
+            }
+            if speech && let Ok(mut st) = shared.lock() {
+                st.speech_armed = false;
             }
             if let Ok(mut st) = shared.lock() {
                 st.marked_doc = doc;
@@ -175,15 +187,46 @@ pub fn with_strip<R>(app: &mut PhotocraftApp, ui: &mut egui::Ui, run: impl FnOnc
     out
 }
 
+fn white_button(label: &str, height: f32) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(label).color(egui::Color32::BLACK).strong())
+        .fill(egui::Color32::WHITE)
+        .min_size(egui::vec2(STRIP_WIDTH - 24.0, height))
+}
+
+/// 우리 아이콘: 코랄 C + 흰 커서 (스트립 위쪽 빈 자리).
+fn draw_icon(ui: &egui::Ui, center: egui::Pos2) {
+    let painter = ui.painter();
+    let coral = egui::Color32::from_rgb(0xFF, 0x6B, 0x57);
+    let r = 16.0;
+    // C 모양: 오른쪽이 열린 굵은 호.
+    let points: Vec<egui::Pos2> = (0..=40)
+        .map(|i| {
+            let a = std::f32::consts::FRAC_PI_4 + (i as f32 / 40.0) * std::f32::consts::TAU * 0.75;
+            center + egui::vec2(r * a.cos(), r * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, egui::Stroke::new(7.0, coral)));
+    // 커서 화살표.
+    let tip = center + egui::vec2(6.0, 4.0);
+    let cursor = vec![
+        tip,
+        tip + egui::vec2(0.0, 14.0),
+        tip + egui::vec2(4.0, 10.0),
+        tip + egui::vec2(7.0, 15.0),
+        tip + egui::vec2(9.5, 13.5),
+        tip + egui::vec2(6.5, 8.5),
+        tip + egui::vec2(11.0, 8.5),
+    ];
+    painter.add(egui::Shape::convex_polygon(cursor, egui::Color32::WHITE, egui::Stroke::new(1.0, egui::Color32::BLACK)));
+}
+
 fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
     let ctx = ui.ctx().clone();
     ui.painter().rect_filled(strip, 0.0, ui.visuals().panel_fill);
     ui.painter().vline(strip.left(), strip.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
-    ui.add_space(8.0);
 
     let active = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
     let shared = state(&ctx);
-    // 다음 파일을 열면(활성 문서가 지목한 문서와 달라지면) 흰색으로 복귀.
     let marked = {
         let Ok(mut st) = shared.lock() else { return };
         if st.marked_doc.is_some() && st.marked_doc != active {
@@ -192,73 +235,145 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
         st.marked_doc.is_some()
     };
     let has_doc = active.is_some();
+    let (ref_count, reference_open, speech_armed) =
+        shared.lock().map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed)).unwrap_or_default();
 
-    // Mark 버튼: 평소 흰 바탕 검은 글씨, 지목되면 파란 바탕 흰 글씨 "Marked".
+    // 아이콘 + 버튼 묶음을 스트립 세로 가운데에 둔다.
+    let group_height = 56.0 + 44.0 + 6.0 + 40.0 + 6.0 + 40.0 + 6.0 + 40.0;
+    ui.add_space(((strip.height() - group_height) / 2.0).max(8.0));
+    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(STRIP_WIDTH - 12.0, 48.0), egui::Sense::hover());
+    draw_icon(ui, icon_rect.center());
+    ui.add_space(8.0);
+
+    // Mark: 평소 흰색, 지목되면 파란색 "Marked".
     let (label, fill, ink) = if marked {
         ("Marked\nfor AI", egui::Color32::from_rgb(0x1E, 0x6F, 0xD9), egui::Color32::WHITE)
     } else {
         ("Mark\nfor AI", egui::Color32::WHITE, egui::Color32::BLACK)
     };
-    let mark_button = egui::Button::new(egui::RichText::new(label).color(ink).strong()).fill(fill).min_size(egui::vec2(STRIP_WIDTH - 24.0, 44.0));
-    let mark_resp = ui.add_enabled(has_doc, mark_button);
+    let mark_resp =
+        ui.add_enabled(has_doc, egui::Button::new(egui::RichText::new(label).color(ink).strong()).fill(fill).min_size(egui::vec2(STRIP_WIDTH - 24.0, 44.0)));
     register_tip(&ctx, mark_resp.rect, "Mark the selected area for Muse. Give the instruction in the chat.");
-
     if mark_resp.clicked() {
         mark(app, &ctx);
     }
     ui.add_space(6.0);
 
-    // 참조이미지 버튼 + 끌어다 넣는 칸.
-    let (reference, reference_open) = shared.lock().map(|st| (st.reference.clone(), st.reference_open)).unwrap_or_default();
-    let ref_label = if reference.is_some() { "Ref ✓\nimage" } else { "Ref\nimage" };
-    let ref_resp = ui.add(egui::Button::new(ref_label).selected(reference_open).min_size(egui::vec2(STRIP_WIDTH - 24.0, 40.0)));
-    register_tip(&ctx, ref_resp.rect, "Attach one reference image to the next mark.");
+    // 말풍선: 켜고 영역을 지목하면 그 자리·크기에 말풍선+대사를 그린다.
+    let (speech_label, speech_fill, speech_ink) = if speech_armed {
+        ("Speech\nbubble ✓", egui::Color32::from_rgb(0x1E, 0x6F, 0xD9), egui::Color32::WHITE)
+    } else {
+        ("Speech\nbubble", egui::Color32::WHITE, egui::Color32::BLACK)
+    };
+    let speech_resp = ui.add_enabled(
+        has_doc,
+        egui::Button::new(egui::RichText::new(speech_label).color(speech_ink).strong()).fill(speech_fill).min_size(egui::vec2(STRIP_WIDTH - 24.0, 40.0)),
+    );
+    register_tip(
+        &ctx,
+        speech_resp.rect,
+        "Speech bubble: select where the bubble goes (place and size), turn this on, press Mark, then give the line in the chat.",
+    );
+    if speech_resp.clicked()
+        && let Ok(mut st) = shared.lock()
+    {
+        st.speech_armed = !st.speech_armed;
+        app.ui.status = if st.speech_armed {
+            "Speech bubble on. Select the bubble area, press Mark, then give the line in the chat.".into()
+        } else {
+            "Speech bubble off.".into()
+        };
+        app.ui.status_error = false;
+    }
+    ui.add_space(6.0);
 
+    // 참조이미지: 누르면 왼쪽으로 image1..image4 네 칸 패널이 열린다.
+    let ref_label = if ref_count > 0 { format!("Ref ✓{ref_count}\nimage") } else { "Ref\nimage".into() };
+    let ref_resp = ui.add(white_button(&ref_label, 40.0));
+    register_tip(&ctx, ref_resp.rect, "Reference images image1 to image4. Click to open the panel, then load or drop an image into each slot.");
     if ref_resp.clicked()
         && let Ok(mut st) = shared.lock()
     {
         st.reference_open = !st.reference_open;
     }
-    if reference_open {
-        ui.add_space(6.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(STRIP_WIDTH - 12.0, 64.0), egui::Sense::hover());
-        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        let stroke = if hovering { egui::Stroke::new(2.0, egui::Color32::from_rgb(0x1E, 0x6F, 0xD9)) } else { ui.visuals().widgets.noninteractive.bg_stroke };
-        ui.painter().rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
-        let text = match &reference {
-            Some(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            None => "Drop\nimage\nhere".into(),
-        };
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(10.0), ui.visuals().text_color());
-        if let Ok(mut st) = shared.lock() {
-            st.reference_rect = Some(rect);
-        }
-        // Windows가 아닌 곳의 드롭도 여기서 받는다 (Windows는 프레임 시작에서 가로챈다).
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        if !dropped.is_empty()
-            && ctx.pointer_latest_pos().is_some_and(|pos| rect.contains(pos))
-            && let Some(path) = dropped.into_iter().next()
-            && let Ok(mut st) = shared.lock()
-        {
-            st.reference = Some(path);
-        }
-        if reference.is_some() && ui.small_button("Clear").clicked() {
-            if let Ok(mut st) = shared.lock() {
-                st.reference = None;
-            }
-        }
-    } else if let Ok(mut st) = shared.lock() {
-        st.reference_rect = None;
-    }
     ui.add_space(6.0);
 
-    // 다음 파일: 앞 파일 작업은 뒤에서 계속된다.
-    let next_resp = ui.add_enabled(has_doc, egui::Button::new("Next\nfile ▸").min_size(egui::vec2(STRIP_WIDTH - 24.0, 40.0)));
+    let next_resp = ui.add_enabled(has_doc, white_button("Next\nfile ▸", 40.0));
     register_tip(&ctx, next_resp.rect, "Open the next image in this folder (Alt+N). The previous job keeps running.");
-
     let shortcut = !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::N));
     if next_resp.clicked() || shortcut {
         open_next_file(app);
+    }
+
+    if reference_open {
+        show_reference_panel(app, &ctx, strip);
+    } else if let Ok(mut st) = shared.lock() {
+        st.reference_rects = [None; 4];
+    }
+}
+
+/// 참조 패널: 스트립 왼쪽으로 열리는 image1..image4 네 칸.
+/// 칸을 누르면 파일 선택, 끌어다 놓아도 된다. ✕로 비운다.
+fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, strip: egui::Rect) {
+    let shared = state(ctx);
+    let names: Vec<Option<String>> = shared.lock().map(|st| st.references.iter().map(|r| r.as_ref().map(|(n, _)| n.clone())).collect()).unwrap_or_default();
+    let width = 176.0;
+    let pos = egui::pos2((strip.left() - width - 8.0).max(4.0), strip.center().y - 190.0);
+    let mut load_slot: Option<usize> = None;
+    let mut clear_slot: Option<usize> = None;
+    egui::Area::new(egui::Id::unique("photojanmang-ref-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_width(width - 16.0);
+            ui.label(egui::RichText::new("Reference images").strong());
+            ui.label(egui::RichText::new("Load or drop into a slot.").weak().small());
+            for slot in 0..4 {
+                ui.add_space(4.0);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(width - 16.0, 64.0), egui::Sense::click());
+                let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty()) && ctx.pointer_latest_pos().is_some_and(|p| rect.contains(p));
+                let stroke =
+                    if hovering { egui::Stroke::new(2.0, egui::Color32::from_rgb(0x1E, 0x6F, 0xD9)) } else { ui.visuals().widgets.noninteractive.bg_stroke };
+                ui.painter().rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+                let text = match names.get(slot).and_then(|n| n.as_deref()) {
+                    Some(name) => format!("image{}\n{}", slot + 1, name),
+                    None => format!("image{}\nDrop image here\nor click to load", slot + 1),
+                };
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(11.0), ui.visuals().text_color());
+                if let Ok(mut st) = shared.lock() {
+                    st.reference_rects[slot] = Some(rect);
+                }
+                if resp.clicked() {
+                    load_slot = Some(slot);
+                }
+                // Windows가 아닌 곳의 드롭도 여기서 받는다.
+                let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+                if !dropped.is_empty()
+                    && ctx.pointer_latest_pos().is_some_and(|p| rect.contains(p))
+                    && let Some(path) = dropped.into_iter().next()
+                    && let Ok(bytes) = std::fs::read(&path)
+                    && let Ok(mut st) = shared.lock()
+                {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reference.png".into());
+                    st.references[slot] = Some((name, bytes));
+                }
+                if names.get(slot).is_some_and(|n| n.is_some()) && ui.small_button(format!("Clear image{}", slot + 1)).clicked() {
+                    clear_slot = Some(slot);
+                }
+            }
+        });
+    });
+    if let Some(slot) = clear_slot
+        && let Ok(mut st) = shared.lock()
+    {
+        st.references[slot] = None;
+    }
+    if let Some(slot) = load_slot {
+        let shared = shared.clone();
+        let _ = app.pick_file_bytes_filtered(&["png", "jpg", "jpeg", "webp", "bmp", "gif"], move |_app, name, bytes| {
+            if let Ok(mut st) = shared.lock() {
+                st.references[slot] = Some((name, bytes));
+            }
+            Ok(serde_json::Value::Null)
+        });
     }
 }
 

@@ -33,6 +33,7 @@ enum Action {
     Remove(String),
     ClearFinished,
     Retry(String),
+    CancelMark(String),
 }
 
 fn state_label(state: &str) -> &str {
@@ -157,6 +158,9 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                     if mark.state == "failed" && ui.small_button("Retry").clicked() {
                         action = Some(Action::Retry(mark.id.clone()));
                     }
+                    if mark.is_active() && !mark.cancel_requested && ui.small_button(crate::i18n::t2("Cancel", "취소")).clicked() {
+                        action = Some(Action::CancelMark(mark.id.clone()));
+                    }
                 });
                 if mark.is_active() || mark.state == "done" {
                     let text = match &mark.message {
@@ -229,6 +233,16 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         }
         Action::ClearFinished => {
             ai_queue::clear_finished();
+            mark_dirty(&state);
+        }
+        Action::CancelMark(id) => {
+            match crate::agent_status::request_cancel(&id) {
+                Ok(()) => {
+                    app.ui.status = "Cancel requested.".into();
+                    app.ui.status_error = false;
+                }
+                Err(e) => crate::notices::error(app, e),
+            }
             mark_dirty(&state);
         }
         Action::Retry(id) => {

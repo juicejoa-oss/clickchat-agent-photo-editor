@@ -86,6 +86,7 @@ pub struct AgentJobStatus {
     pub updated_at_ms: u64,
     /// Retry를 눌렀지만 에이전트가 아직 다시 집어가지 않은 상태.
     pub retry_requested: bool,
+    pub cancel_requested: bool,
 }
 
 impl AgentJobStatus {
@@ -127,6 +128,9 @@ fn percent_field(v: &Value) -> Option<f32> {
 
 /// job.json(+status.json, +result.json)을 표시 상태로 합친다. 순수 함수라 테스트한다.
 pub fn merge_status(job: &Value, status: Option<&Value>, result: Option<&Value>, retry_requested: bool) -> AgentJobStatus {
+    merge_status_cancel(job, status, result, retry_requested, false)
+}
+pub fn merge_status_cancel(job: &Value, status: Option<&Value>, result: Option<&Value>, retry_requested: bool, cancel_requested: bool) -> AgentJobStatus {
     let mut out = AgentJobStatus {
         id: str_field(job, "id").unwrap_or_default(),
         state: str_field(job, "state").unwrap_or_else(|| "marked".into()),
@@ -140,6 +144,7 @@ pub fn merge_status(job: &Value, status: Option<&Value>, result: Option<&Value>,
         created_at_ms: u64_field(job, "createdAtMs"),
         updated_at_ms: u64_field(job, "updatedAtMs"),
         retry_requested,
+        cancel_requested,
     };
     if let Some(status) = status {
         if let Some(state) = str_field(status, "state") {
@@ -209,7 +214,11 @@ fn list_jobs_in(exchange: &std::path::Path) -> Vec<AgentJobStatus> {
         };
         let result = read_json(&output_dir.join("result.json"));
         let retry_requested = dir.join("retry.json").is_file();
-        let mut merged = merge_status(&job, status.as_ref(), result.as_ref(), retry_requested);
+        let cancel_requested = dir.join("cancel.json").is_file();
+        let mut merged = merge_status_cancel(&job, status.as_ref(), result.as_ref(), retry_requested, cancel_requested);
+        if cancel_requested && merged.is_active() {
+            merged.state = "cancelled".into();
+        }
         if merged.id.is_empty() {
             merged.id = id;
         }
@@ -286,6 +295,72 @@ pub fn attach_reference(job_id: &str, reference: &std::path::Path) -> Result<(),
     {
         obj.insert("referencePath".into(), record["referencePath"].clone());
         obj.insert("referenceFile".into(), record["referenceFile"].clone());
+        let _ = write_json(&job_path, &job);
+    }
+    Ok(())
+}
+
+/// 취소 요청: cancel.json을 남기고 대기 중이면 job state도 cancelled로.
+/// 실행 중이면 에이전트 스크립트가 cancel.json을 보고 ComfyUI를 중단한다.
+pub fn request_cancel(id: &str) -> Result<(), String> {
+    let dir = job_dir(id).ok_or("Agent exchange folder is unavailable")?;
+    write_json(&dir.join("cancel.json"), &serde_json::json!({"id": id, "requestedAtMs": now_ms()}))?;
+    let job_path = dir.join("job.json");
+    if let Some(mut job) = read_json(&job_path)
+        && let Some(obj) = job.as_object_mut()
+    {
+        if matches!(obj.get("state").and_then(Value::as_str), Some("marked" | "queued")) {
+            obj.insert("state".into(), Value::String("cancelled".into()));
+        }
+        obj.insert("cancelRequestedAtMs".into(), serde_json::json!(now_ms()));
+        let _ = write_json(&job_path, &job);
+    }
+    Ok(())
+}
+
+/// 참조이미지 최대 4개(image1..image4 슬롯)를 job에 포함시킨다.
+/// 파일은 reference1..4.*로 복사하고 reference.json에 목록을 남긴다.
+/// 에이전트 스크립트는 슬롯 순서대로 Ideogram image2..image5에 연결한다
+/// (image1은 편집할 사진 자체다).
+pub fn attach_references(job_id: &str, slots: &[Option<(String, Vec<u8>)>]) -> Result<usize, String> {
+    let dir = job_dir(job_id).ok_or("Agent exchange folder is unavailable")?;
+    let mut records = Vec::new();
+    for (i, slot) in slots.iter().enumerate().take(4) {
+        let Some((name, bytes)) = slot else {
+            records.push(Value::Null);
+            continue;
+        };
+        let ext =
+            std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).filter(|e| !e.is_empty()).unwrap_or_else(|| "png".into());
+        let file_name = format!("reference{}.{ext}", i + 1);
+        std::fs::write(dir.join(&file_name), bytes).map_err(|e| e.to_string())?;
+        records.push(serde_json::json!({"slot": i + 1, "label": format!("image{}", i + 1), "referenceFile": file_name, "originalName": name}));
+    }
+    let count = records.iter().filter(|r| !r.is_null()).count();
+    if count == 0 {
+        return Ok(0);
+    }
+    write_json(&dir.join("reference.json"), &serde_json::json!({"references": records}))?;
+    let job_path = dir.join("job.json");
+    if let Some(mut job) = read_json(&job_path)
+        && let Some(obj) = job.as_object_mut()
+    {
+        obj.insert("references".into(), serde_json::json!(records));
+        let _ = write_json(&job_path, &job);
+    }
+    Ok(count)
+}
+
+/// 말풍선 지목: 선택 영역이 말풍선의 자리·크기다. 대사는 채팅으로 받는다.
+pub fn attach_speech(job_id: &str) -> Result<(), String> {
+    let dir = job_dir(job_id).ok_or("Agent exchange folder is unavailable")?;
+    write_json(&dir.join("speech.json"), &serde_json::json!({"speechBubble": true, "mode": "speech"}))?;
+    let job_path = dir.join("job.json");
+    if let Some(mut job) = read_json(&job_path)
+        && let Some(obj) = job.as_object_mut()
+    {
+        obj.insert("mode".into(), Value::String("speech".into()));
+        obj.insert("speechBubble".into(), Value::Bool(true));
         let _ = write_json(&job_path, &job);
     }
     Ok(())

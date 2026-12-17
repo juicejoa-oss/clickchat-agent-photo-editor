@@ -25,11 +25,51 @@ result.json의 layerName으로 레이어를 만든다.
 같은 지목은 두 번 처리하지 않는다: 잠금 파일 + 상태 전이로 막고,
 다시 뽑으려면 --retry를 명시해야 한다.
 """
-import argparse, base64, json, math, os, socket, struct, sys
+import argparse, base64, json, math, os, socket, struct, subprocess, sys
 import threading, time, urllib.error, urllib.parse, urllib.request, uuid, zlib
 from pathlib import Path
 
 COMFY = os.environ.get("PHOTOJANMANG_COMFY", "http://127.0.0.1:8188")
+# ComfyUI 실행 명령 (꺼져 있으면 창 없이 켠다). 예: PHOTOJANMANG_COMFY_CMD=
+# "D:\\ComfyUI\\python_embeded\\python.exe D:\\ComfyUI\\main.py --port 8188"
+COMFY_CMD = os.environ.get("PHOTOJANMANG_COMFY_CMD", "")
+
+
+class Cancelled(Exception):
+    pass
+
+
+def comfy_alive():
+    try:
+        req = urllib.request.Request(COMFY + "/system_stats")
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def ensure_comfy(status=None):
+    """꺼져 있으면 콘솔 창 없이 켜고 응답할 때까지 기다린다 (속도·상주).
+    한 번 켜지면 끄지 않는다: 모델이 상주해 다음 작업이 빠르다."""
+    if comfy_alive():
+        return True
+    if not COMFY_CMD:
+        return False
+    if status:
+        status.update(state="working", percent=2, stage="starting ComfyUI (hidden)")
+    kwargs = {}
+    if os.name == "nt":
+        # CREATE_NO_WINDOW: 사용자 화면에 콘솔 창을 띄우지 않는다.
+        kwargs["creationflags"] = 0x08000000
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(COMFY_CMD, shell=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+    for _ in range(120):
+        if comfy_alive():
+            return True
+        time.sleep(2)
+    return False
 MODELS = {
     "krea_model": r"krea2\krea2_turbo_fp8_scaled.safetensors",
     "krea_clip": "qwen3vl_4b_fp8_scaled.safetensors",
@@ -286,7 +326,7 @@ class ProgressSocket(threading.Thread):
         return (fin, opcode, payload), buf
 
 
-def run_graph(graph, status, stage_labels=None, timeout=900):
+def run_graph(graph, status, stage_labels=None, timeout=900, job_dir=None):
     """그래프를 제출하고 진행률을 status에 흘리며 결과 PNG를 받는다."""
     stage_labels = stage_labels or {}
     client_id = uuid.uuid4().hex
@@ -312,6 +352,12 @@ def run_graph(graph, status, stage_labels=None, timeout=900):
         pid = post_json("/prompt", {"prompt": graph, "client_id": client_id})["prompt_id"]
         status.update(percent=5, stage="queued in ComfyUI")
         while time.time() - start < timeout:
+            if job_dir is not None and (Path(job_dir) / "cancel.json").is_file():
+                try:
+                    post_json("/interrupt", {})
+                except Exception:
+                    pass
+                raise Cancelled("cancelled by user")
             hist = get_json(f"/history/{pid}")
             if pid in hist:
                 entry = hist[pid]
@@ -343,18 +389,28 @@ def run_graph(graph, status, stage_labels=None, timeout=900):
 
 # ── 그래프 ───────────────────────────────────────────────────────────────────
 
-def _reference_nodes(graph, reference_name, reference_mp):
-    """참조이미지 1개를 picture 2(images.image2)로 연결할 노드를 넣는다."""
-    graph["22"] = node("LoadImage", image=reference_name)
-    graph["23"] = node("ResizeImageMaskNode", input=["22", 0],
+def _reference_nodes(graph, reference_name, reference_mp, slot=0):
+    """참조이미지 1개를 picture slot+2(images.image{slot+2})로 연결한다.
+    편집기 패널의 image1..image4 슬롯이 여기의 image2..image5다
+    (image1은 편집할 사진 자체)."""
+    load_id, resize_id = str(22 + slot * 2), str(23 + slot * 2)
+    graph[load_id] = node("LoadImage", image=reference_name)
+    graph[resize_id] = node("ResizeImageMaskNode", input=[load_id, 0],
                        resize_type="scale total pixels",
                        **{"resize_type.megapixels": reference_mp},
                        scale_method="area")
-    return ["23", 0]
+    return [resize_id, 0]
+
+
+def _attach_references(graph, references, targets):
+    for slot, (name, mp) in enumerate(references[:4]):
+        ref = _reference_nodes(graph, name, mp, slot)
+        for target in targets:
+            graph[target]["inputs"][f"images.image{slot + 2}"] = ref
 
 
 def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
-                   reference_name=None, reference_mp=1.0):
+                   reference_name=None, reference_mp=1.0, references=()):
     # AusBoss Edit Only 워크플로의 핵심 편집 서브그래프만 추출한 API 그래프.
     # 설명 타일·Compare·SeedVR2 업스케일·bf16 스위치는 뺐다.
     # 프롬프트는 에이전트가 영어로 다듬고 Magic Prompt가 JSON 캡션으로 바꾸며,
@@ -403,15 +459,13 @@ def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
                    change_threshold=15, blur=8, feather=60, shade_match=True),
         "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang"),
     }
-    if reference_name:
-        ref = _reference_nodes(graph, reference_name, reference_mp)
-        graph["20"]["inputs"]["images.image2"] = ref
-        graph["7"]["inputs"]["images.image2"] = ref
+    refs = list(references) or ([(reference_name, reference_mp)] if reference_name else [])
+    _attach_references(graph, refs, ("20", "7"))
     return graph
 
 
 def outpaint_graph(prompt, canvas_name, mask_name, seed, lora_name=None,
-                   reference_name=None, reference_mp=1.0):
+                   reference_name=None, reference_mp=1.0, references=()):
     # AusBoss Rotate+Outpaint 워크플로의 핵심 그래프: 회전·패딩으로 만든
     # 회색 캔버스(canvas)와 새 영역 마스크를 스크립트가 준비해 넘기고,
     # Outpaint LoRA(0.5)를 얹은 Ideogram이 회색을 채운다. 프롬프트는
@@ -446,9 +500,8 @@ def outpaint_graph(prompt, canvas_name, mask_name, seed, lora_name=None,
                    mask=["24", 0]),
         "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang-outpaint"),
     }
-    if reference_name:
-        ref = _reference_nodes(graph, reference_name, reference_mp)
-        graph["7"]["inputs"]["images.image2"] = ref
+    refs = list(references) or ([(reference_name, reference_mp)] if reference_name else [])
+    _attach_references(graph, refs, ("7",))
     return graph
 
 
@@ -500,12 +553,28 @@ def edit_prompt(prompt, meta, has_reference=False):
             "Do not enlarge, shift, or reshape the face, nose, eyes, hair, or body."
         )
     if has_reference and "image2" not in text.lower() and "picture 2" not in text.lower():
-        text += (" The second picture (image2) is a reference image: take the "
-                 "requested object, style, or appearance from image2 and apply "
+        text += (" Pictures image2 to image5, when present, are reference "
+                 "images (the editor panel slots image1 to image4): take the "
+                 "requested object, style, or appearance from them and apply "
                  "it to the first picture.")
     if "keep " not in text.lower():
         text += " Keep the character, face, hair, pose, background and composition unchanged."
     return text
+
+
+def speech_prompt(prompt, meta):
+    """말풍선: 선택 영역이 자리·크기, 지시문이 대사(정확한 글자)다.
+    Ideogram의 글자·디자인 강점을 쓴다. 대사는 번역하지 않고 그대로."""
+    text = prompt.strip()
+    base = edit_prompt(
+        "Draw one clean comic speech bubble inside the marked region, "
+        "sized to fill that region, with a small tail pointing toward the "
+        "speaker. Inside the bubble, typeset exactly this text, spelled "
+        f"exactly as written, large and legible: \u201c{text}\u201d. "
+        "White bubble fill, thin dark outline, dark text. "
+        "Do not add any other text, letters, or watermark anywhere.",
+        meta, has_reference=False)
+    return base
 
 
 def outpaint_prompt(prompt, has_reference=False):
@@ -790,6 +859,25 @@ def find_reference(job_dir, meta):
     return None
 
 
+def find_references(job_dir, meta):
+    """참조이미지 목록 (슬롯 순서, 최대 4개). 새 규격 reference.json의
+    references 배열이 정본이고, 옛 단일 reference도 받는다."""
+    record = read_json(job_dir / "reference.json") or {}
+    out = []
+    refs = record.get("references") or meta.get("references") or []
+    if isinstance(refs, list):
+        for item in refs[:4]:
+            if isinstance(item, dict) and item.get("referenceFile"):
+                path = job_dir / Path(item["referenceFile"]).name
+                if path.is_file():
+                    out.append(path)
+    if not out:
+        single = find_reference(job_dir, meta)
+        if single:
+            out.append(single)
+    return out
+
+
 LOCK_STALE_MS = 60 * 60 * 1000  # 생성 타임아웃(기본 900초)보다 넉넉히 길게
 
 
@@ -859,6 +947,8 @@ def job_mode(args, meta, pad, rotate_deg):
     if args.mode:
         return args.mode
     mode = str(meta.get("mode") or meta.get("kind") or meta.get("task") or "").lower()
+    if mode in ("speech", "speech-bubble", "bubble") or meta.get("speechBubble"):
+        return "speech"
     if mode in ("outpaint", "rotate", "expand", "outpainting"):
         return "outpaint"
     if rotate_deg or any(pad.values()):
@@ -894,6 +984,8 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
         # job 상태를 건드리지 않는다.
         token = claim(job_dir, meta)
         fresh = read_json(job_dir / "job.json") or meta
+        if (job_dir / "cancel.json").is_file() and not retry:
+            raise Cancelled("cancelled by user")
         state = fresh.get("state", "marked")
         # 잠금을 우리가 잡았으므로 state가 working으로 남아 있으면 죽은
         # 처리가 남긴 것이다. 다시 집어가는 것이 복구다.
@@ -933,19 +1025,23 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
         pad = parse_pad(args, meta)
         rotate_deg = job_rotate(args, meta)
         mode = job_mode(args, meta, pad, rotate_deg)
-        reference_path = find_reference(job_dir, meta)
+        ensure_comfy(status)
+        reference_paths = find_references(job_dir, meta)
+        reference_path = reference_paths[0] if reference_paths else None
         if mode == "generate" and reference_path:
             raise JobError("reference images are not supported for blank-canvas "
                            "generation yet; remove the reference or mark a photo")
         reference_name, reference_mp = None, 1.0
-        if reference_path:
-            ref_bytes = reference_path.read_bytes()
+        references = []
+        for slot, ref_path in enumerate(reference_paths):
+            ref_bytes = ref_path.read_bytes()
             size = png_size(ref_bytes) or jpeg_size(ref_bytes)
-            if size:
-                reference_mp = max(0.05, min(1.0, size[0] * size[1] / 1_000_000))
-            status.update(state="working", percent=3, stage="uploading reference image")
-            ext = reference_path.suffix.lower() or ".png"
-            reference_name = upload(ref_bytes, f"{output_id}-reference{ext}")
+            mp = max(0.05, min(1.0, size[0] * size[1] / 1_000_000)) if size else 1.0
+            status.update(state="working", percent=3, stage=f"uploading reference image{slot + 1}")
+            ext = ref_path.suffix.lower() or ".png"
+            references.append((upload(ref_bytes, f"{output_id}-reference{slot + 1}{ext}"), mp))
+        if references:
+            reference_name, reference_mp = references[0]
 
         meta.update({"state": "working", "instruction": instruction,
                      "layerName": name, "seed": seed, "attempt": attempt,
@@ -1010,12 +1106,12 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
             graph = outpaint_graph(prompt, canvas_name, mask_name, seed,
                                    lora_name=args.outpaint_lora,
                                    reference_name=reference_name,
-                                   reference_mp=reference_mp)
+                                   reference_mp=reference_mp, references=references)
         else:
-            mode = "edit"
+            mode = "speech" if mode == "speech" else "edit"
             if not input_png:
                 raise JobError(f"job {job_id} has no input.png to edit")
-            prompt = edit_prompt(instruction, meta, bool(reference_name))
+            prompt = speech_prompt(instruction, meta) if mode == "speech" else edit_prompt(instruction, meta, bool(reference_name))
             # 확정 설정: 전체 사진 2MP + Auto prompt + Snapback.
             # --megapixels를 명시할 때만 바꾼다.
             megapixels = args.megapixels if args.megapixels else 2.0
@@ -1024,12 +1120,13 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
             graph = ideogram_graph(prompt, image_name, seed,
                                    megapixels=megapixels,
                                    reference_name=reference_name,
-                                   reference_mp=reference_mp)
+                                   reference_mp=reference_mp,
+                                   references=references)
 
         meta["prompt"] = prompt
         write_json_atomic(job_dir / "job.json", meta)
         png, elapsed = run_graph(graph, status, STAGE_LABELS,
-                                 timeout=args.timeout)
+                                 timeout=args.timeout, job_dir=job_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "result.png").write_bytes(png)
         result = {"id": output_id, "sourceJobId": job_id, "state": "done",
@@ -1038,7 +1135,7 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                   "documentBounds": meta.get("documentBounds"),
                   # Ideogram 편집은 Snapback 결과 전체가 결과다. 마스크로
                   # 잘라 얹지 않고, 편집기가 바뀐 부분만 합성한다.
-                  "wholeDocument": True if mode in ("edit", "outpaint")
+                  "wholeDocument": True if mode in ("edit", "outpaint", "speech")
                   else bool(meta.get("wholeDocument")),
                   "blankCanvas": mode == "generate",
                   "mode": mode, "canvas": canvas_geometry,
@@ -1055,6 +1152,16 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
         write_json_atomic(job_dir / "job.json", meta)
         status.update(state="done", percent=100, stage="done", error=None)
         return result
+    except Cancelled as e:
+        if status:
+            status.update(state="cancelled", stage="cancelled", error=None)
+        if token and started:
+            meta.update({"state": "cancelled", "finishedAtMs": now_ms(), "error": None})
+            try:
+                write_json_atomic(job_dir / "job.json", meta)
+            except OSError:
+                pass
+        raise JobError(str(e))
     except Exception as e:
         reason = str(e)[:1000]
         # 재시도 실패 시 이전 후보를 되돌린다. 후보가 살아 있으면
@@ -1127,7 +1234,7 @@ def main():
                     help="draw another candidate for a finished/failed mark with a new seed")
     ap.add_argument("--retry-file", default="",
                     help="retry request JSON ({seed, prompt, instruction, label})")
-    ap.add_argument("--mode", choices=["edit", "generate", "outpaint"], default="")
+    ap.add_argument("--mode", choices=["edit", "generate", "outpaint", "speech"], default="")
     ap.add_argument("--rotate", type=float, default=None, help="degrees, outpaint mode")
     ap.add_argument("--pad", default="", help="left,top,right,bottom pixels, outpaint mode")
     for side in ("left", "top", "right", "bottom"):
