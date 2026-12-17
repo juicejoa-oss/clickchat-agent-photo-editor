@@ -649,7 +649,11 @@ def edit_prompt(prompt, meta, has_reference=False, context_bounds=None):
     ([y_min, x_min, y_max, x_max], 0-1000)으로 위치·크기를 같이 준다.
     bbox는 문서가 아니라 실제로 보낸 맥락 크롭 기준이다.
     """
-    text = prompt.strip()
+    # R10 프롬프트 틀: 범위 지정 -> 유지 조건 -> 지시 -> 물체 전체
+    # 포함·잘림 금지. Ideogram(Magic Prompt/verbatim)과 MiniMax(verbatim)가
+    # 같은 틀을 쓴다. 지시만 던지면 모델이 범위를 넘겨 다시 그리거나
+    # 물체를 경계에서 잘라 낸다.
+    instruction = prompt.strip()
     bounds = meta.get("bounds")
     doc = context_bounds or meta.get("documentBounds")
     if bounds and doc and len(bounds) == 4 and len(doc) == 4 \
@@ -662,21 +666,40 @@ def edit_prompt(prompt, meta, has_reference=False, context_bounds=None):
             round(1000 * (bounds[3] - doc[1]) / dh),
             round(1000 * (bounds[2] - doc[0]) / dw),
         ]
-        text += (
-            f" The user marked the region bbox {bbox} "
+        scope = (
+            f"Edit only inside the marked region bbox {bbox} "
             "(0-1000 coordinates, [y_min, x_min, y_max, x_max]). "
-            "Make this one change inside that marked region only, at a natural "
-            "size for the subject, fully contained within the region. "
-            "Do not enlarge, shift, or reshape the face, nose, eyes, hair, or body."
+            "Change nothing outside that region."
         )
-    if has_reference and "image2" not in text.lower() and "picture 2" not in text.lower():
-        text += (" Pictures image2 to image5, when present, are reference "
-                 "images (the editor panel slots image1 to image4): take the "
-                 "requested object, style, or appearance from them and apply "
-                 "it to the first picture.")
-    if "keep " not in text.lower():
-        text += " Keep the character, face, hair, pose, background and composition unchanged."
-    return text
+        containment = (
+            "The complete object must fit entirely inside the marked region "
+            "with a small margin, at a natural size for the subject. "
+            "Do not crop, clip, or cut off any part of it at the region "
+            "boundary; scale it down if needed so nothing is truncated."
+        )
+    else:
+        scope = "Edit the whole picture."
+        containment = (
+            "The complete object must fit entirely inside the picture frame "
+            "with a small margin. Do not crop, clip, or cut off any part "
+            "of it at the image edge; scale it down if needed so nothing "
+            "is truncated."
+        )
+    keep = (
+        "Keep the character, face, eyes, nose, mouth, hair, body shape, "
+        "pose, background, lighting and composition unchanged. "
+        "Do not enlarge, shift, or reshape the face or body."
+    )
+    reference = ""
+    if has_reference and "image2" not in instruction.lower() \
+            and "picture 2" not in instruction.lower():
+        reference = (
+            " Pictures image2 to image5, when present, are reference "
+            "images (the editor panel slots image1 to image4): take the "
+            "requested object, style, or appearance from them and apply "
+            "it to the first picture."
+        )
+    return f"{scope} {keep} Instruction: {instruction}{reference} {containment}"
 
 
 def speech_prompt(prompt, meta, context_bounds=None):
