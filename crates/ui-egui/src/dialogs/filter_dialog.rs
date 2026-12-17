@@ -705,8 +705,8 @@ fn ai_fill_rows(app: &PhotocraftApp, params: &mut Vec<Param>) {
     }).not_remembered());
     params.push(Param::custom("promptHint", Label::Empty, move |ui, _, _| {
         ui.label(crate::i18n::t2(
-            "Describe the result in English for accuracy (e.g. red-tinted sunglasses with a black frame). Ask Muse in the right panel to translate.",
-            "결과를 영어로 묘사하면 정확해요 (예: red-tinted sunglasses with a black frame). 오른쪽 Muse 패널에 번역을 맡겨도 돼요.",
+            "Write the edit in English (e.g. Add red-tinted sunglasses with a black frame over her eyes). Ask Muse in the right panel to translate.",
+            "수정은 영어로 적으면 정확해요 (예: Add red-tinted sunglasses with a black frame over her eyes). 오른쪽 Muse 패널에 번역을 맡겨도 돼요.",
         ))
     }).not_remembered());
     params.push(Param::custom("queueNote", Label::Empty, move |ui, _, _| {

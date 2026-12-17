@@ -104,17 +104,17 @@ impl PersistedAiJob {
         matches!(self.state.as_str(), "done" | "failed" | "cancelled" | "interrupted")
     }
 
-    /// tela 전환 전(ComfyUI/브리지 시절) 작업인가. 새 작업은 backend가
-    /// "tela"로 기록되므로, 표시가 없고 옛 백엔드 흔적이 있으면 옛 작업이다.
+    /// 옛 백엔드(브리지/tela 시절) 작업인가. 새 작업은 backend가 "comfy"로
+    /// 기록된다. 완료된 옛 작업은 결과 기록이라 숨기지 않는다.
     pub fn is_legacy(&self) -> bool {
-        if self.backend.as_deref() == Some("tela") {
+        if self.backend.as_deref() == Some("comfy") || self.state == "done" {
             return false;
         }
-        if self.bridge_job_id.is_some() {
+        if self.backend.as_deref() == Some("tela") || self.bridge_job_id.is_some() {
             return true;
         }
         let error = self.error.as_deref().unwrap_or_default();
-        error.contains("ComfyUI") || error.contains("8188") || error.contains("브리지")
+        error.contains("ComfyUI") || error.contains("8188") || error.contains("브리지") || error.contains("tela")
     }
 }
 
@@ -306,7 +306,7 @@ pub fn create(new: NewAiJob) -> Option<String> {
         document_path: new.document_path,
         document_id: new.document_id,
         bounds: new.bounds,
-        backend: Some("tela".into()),
+        backend: Some("comfy".into()),
         created_at_ms: created,
         updated_at_ms: created,
         ..Default::default()
@@ -546,15 +546,20 @@ mod tests {
         old.error = None;
         old.result_file = Some("result.png".into());
         write_job(&root, &old).unwrap();
-        // 새 tela 실패는 그대로 보인다
+        // 새 ComfyUI 실패는 그대로 보인다
         old.id = "300-1-2".into();
         old.state = "failed".into();
-        old.error = Some("tela 오류".into());
+        old.error = Some("ComfyUI 오류".into());
         old.result_file = None;
+        old.backend = Some("comfy".into());
+        write_job(&root, &old).unwrap();
+        // tela 시절 실패는 보관 처리된다
+        old.id = "400-1-3".into();
+        old.error = Some("tela 오류".into());
         old.backend = Some("tela".into());
         write_job(&root, &old).unwrap();
 
-        let jobs = list_in(&root, 400);
+        let jobs = list_in(&root, 500);
         let ids: Vec<_> = jobs.iter().map(|j| j.id.as_str()).collect();
         assert_eq!(ids, ["200-1-1", "300-1-2"], "옛 실패만 숨겨야 한다");
         // 보관 처리만 하고 폴더는 지우지 않는다

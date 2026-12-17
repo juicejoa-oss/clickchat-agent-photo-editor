@@ -1,114 +1,65 @@
-//! PhotoJanMang AI 설정: tela 연결, 모델 양자화 등급, LoRA.
-//!
-//! 기본값은 사양이 낮은 PC를 위한 **최소 양자화(minimal)** 다. 에이전트가
-//! 붙어 있으므로, GPU 사양이 좋으면 에이전트가 상위 등급 모델을 내려받아
-//! `ai-settings.json`의 등급을 올리는 업그레이드 구조를 쓴다
-//! (`write_upgrade_request`가 그 요청 파일을 남긴다).
+//! PhotoJanMang AI 설정: ComfyUI 연결과 Krea 2(생성)·MOSS-Image Edit(수정)
+//! 모델 파일. 기존 ComfyUI·모델 설치를 먼저 감지해 중복 다운로드하지 않는다.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ModelTier {
-    /// 최소 양자화: MiniMax W4A8/INT4. 기본값.
-    Minimal,
-    /// 균형: MiniMax INT8.
-    Balanced,
-    /// 품질: MiniMax BF16.
-    Quality,
-}
-
-impl ModelTier {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Minimal => "minimal",
-            Self::Balanced => "balanced",
-            Self::Quality => "quality",
-        }
-    }
-    pub fn from_label(s: &str) -> Option<Self> {
-        match s {
-            "minimal" => Some(Self::Minimal),
-            "balanced" => Some(Self::Balanced),
-            "quality" => Some(Self::Quality),
-            _ => None,
-        }
-    }
-    /// VRAM(GB)에 맞는 권장 등급. 에이전트 업그레이드 판단 기준.
-    pub fn recommended(vram_gb: f32) -> Self {
-        if vram_gb >= 20.0 {
-            Self::Quality
-        } else if vram_gb >= 12.0 {
-            Self::Balanced
-        } else {
-            Self::Minimal
-        }
-    }
-}
-
-/// 등급별 모델 파일 세트 (모델 폴더 하위 구조 기준).
-#[derive(Clone, Debug, Serialize)]
-pub struct ModelFiles {
-    /// MiniMax H3 Image (선택 모델, 사용자가 직접 내려받는다).
-    pub minimax_model: &'static str,
-    pub minimax_clip: &'static str,
-    pub minimax_vae: &'static str,
-}
-
-pub fn model_files(tier: ModelTier) -> ModelFiles {
-    // MiniMax-H3-Image 체크포인트 파일명.
-    ModelFiles {
-        minimax_model: match tier {
-            ModelTier::Minimal => "minimax_h3_image_pruned_w4a8.safetensors",
-            ModelTier::Balanced => "minimax_h3_image_pruned_int8_convrot.safetensors",
-            ModelTier::Quality => "minimax_h3_image_pruned_bf16.safetensors",
-        },
-        minimax_clip: "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
-        minimax_vae: "ostris_h3_image_vae_fp16.safetensors",
-    }
-}
-
-/// 생성 백엔드. tela serve OpenAI 호환 API + MiniMax-H3-Image만 쓴다.
-/// 옛 설정 파일의 다른 값(comfy 등)은 tela로 읽는다.
+/// 생성 백엔드. ComfyUI + Krea 2 Turbo(생성) + MOSS-Image Edit LoRA(수정).
+/// 옛 설정 파일의 다른 값(tela 등)은 ComfyUI로 읽는다.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendKind {
     #[default]
     #[serde(other)]
-    Tela,
+    Comfy,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiSettings {
     pub backend: BackendKind,
-    /// tela serve 포트 (기본 8765).
-    pub tela_port: u16,
-    /// tela 실행 파일 경로. 비어 있으면 기존 설치를 자동 감지한다.
-    pub tela_path: String,
+    /// ComfyUI 포트 (기본 8188).
+    pub comfy_port: u16,
+    /// ComfyUI 설치 폴더(Easy-Install 루트 또는 ComfyUI 폴더).
+    /// 비어 있으면 기존 설치를 자동 감지한다.
+    pub comfy_dir: String,
     /// 모델 폴더. 비어 있으면 기존 모델 폴더를 자동 감지한다.
     pub models_dir: String,
-    /// 모델 양자화 등급. 기본 minimal.
-    pub tier: ModelTier,
-    /// 이미지 VAE 파일명. 기본은 화질 개선용 Ostris H3 Image VAE.
-    pub image_vae: String,
-    pub minimax_lora: String,
-    pub minimax_lora_strength: f32,
+    /// Krea 2 생성 모델 (diffusion_models 하위 상대 경로).
+    pub krea_model: String,
+    pub krea_clip: String,
+    pub krea_vae: String,
+    /// MOSS-Image 수정 모델 세트.
+    pub moss_model: String,
+    pub moss_clip: String,
+    pub moss_vae: String,
+    pub moss_edit_lora: String,
+    /// 생성(Krea 2)에 얹을 사용자 LoRA. 비어 있으면 없음.
+    #[serde(alias = "minimax_lora")]
+    pub lora: String,
+    #[serde(alias = "minimax_lora_strength")]
+    pub lora_strength: f32,
     pub seed: u64,
 }
 
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
-            backend: BackendKind::Tela,
-            tela_port: 8765,
-            tela_path: String::new(),
+            backend: BackendKind::Comfy,
+            comfy_port: 8188,
+            comfy_dir: String::new(),
             models_dir: String::new(),
-            tier: ModelTier::Minimal,
-            image_vae: "ostris_h3_image_vae_fp16.safetensors".into(),
-            minimax_lora: String::new(),
-            minimax_lora_strength: 1.0,
+            // ComfyUI 공식 Krea-2 Turbo 템플릿 파일 세트.
+            krea_model: r"krea2\krea2_turbo_fp8_scaled.safetensors".into(),
+            krea_clip: "qwen3vl_4b_fp8_scaled.safetensors".into(),
+            krea_vae: "qwen_image_vae.safetensors".into(),
+            // ComfyUI 공식 MOSS-Image Edit 템플릿 파일 세트 (기존 설치 파일명).
+            moss_model: r"moss\moss-image-sft-dit-int8-convrot.safetensors".into(),
+            moss_clip: r"moss\qwen3.5_9b_uncensored_int8_convrot.safetensors".into(),
+            moss_vae: r"moss\flux2-vae.safetensors".into(),
+            moss_edit_lora: r"moss\Edit\moss_image_edit_lora_rank_64_bf16.safetensors".into(),
+            lora: String::new(),
+            lora_strength: 1.0,
             seed: 0,
         }
     }
@@ -118,51 +69,68 @@ pub fn settings_path() -> Option<PathBuf> {
     crate::ai_queue::queue_dir().and_then(|dir| dir.parent().map(|parent| parent.join("ai-settings.json")))
 }
 
-/// 기존 tela 설치 후보 (중복 설치 방지: 있는 것을 먼저 쓴다).
-pub const TELA_CANDIDATES: &[&str] = &[r"D:\muse6\tela\current\bin\tela.exe", r"D:\muse1\photojanmang\tela\bin\tela.exe"];
+/// 기존 ComfyUI 설치 후보 (중복 설치 방지: 있는 것을 먼저 쓴다).
+pub const COMFY_CANDIDATES: &[&str] = &[
+    r"D:\ComfyUI\ComfyUI-Easy-Install",
+    r"D:\ComfyUI",
+    r"D:\muse1\photojanmang\comfyui",
+];
 /// 기존 모델 폴더 후보.
 pub const MODELS_CANDIDATES: &[&str] = &[r"D:\models", r"D:\muse1\photojanmang\models"];
 
 impl AiSettings {
-    /// 설정값이 없으면 기존 설치를 감지한다. 다른 사용자 PC에서는
-    /// 에이전트가 tela·모델을 받아 photojanmang 폴더에 넣는 구조다.
-    pub fn resolved_tela_path(&self) -> String {
-        if !self.tela_path.is_empty() {
-            return self.tela_path.clone();
+    /// ComfyUI 루트(main.py가 있는 폴더)를 찾는다. Easy-Install 구조면
+    /// 하위 ComfyUI 폴더까지 내려간다.
+    pub fn resolved_comfy_root(&self) -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if !self.comfy_dir.is_empty() {
+            candidates.push(PathBuf::from(&self.comfy_dir));
         }
-        TELA_CANDIDATES.iter().find(|c| std::path::Path::new(c).exists()).map(|c| c.to_string()).unwrap_or_default()
+        candidates.extend(COMFY_CANDIDATES.iter().map(PathBuf::from));
+        for base in candidates {
+            if base.join("main.py").exists() {
+                return Some(base);
+            }
+            let nested = base.join("ComfyUI");
+            if nested.join("main.py").exists() {
+                return Some(nested);
+            }
+        }
+        None
+    }
+    /// ComfyUI를 띄울 Python. Easy-Install의 python_embeded를 먼저 쓴다.
+    pub fn resolved_comfy_python(&self) -> Option<PathBuf> {
+        let root = self.resolved_comfy_root()?;
+        for candidate in [
+            root.parent().map(|p| p.join("python_embeded").join("python.exe")),
+            Some(root.join("python_embeded").join("python.exe")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        None
     }
     pub fn resolved_models_dir(&self) -> String {
         if !self.models_dir.is_empty() {
             return self.models_dir.clone();
         }
-        MODELS_CANDIDATES.iter().find(|c| std::path::Path::new(c).join("diffusion_models").exists()).map(|c| c.to_string()).unwrap_or_default()
-    }
-    /// 등급 파일이 모델 폴더에 없으면, 이미 있는 MiniMax 이미지
-    /// 체크포인트(int8 등)를 우선 쓴다 (중복 다운로드 방지).
-    pub fn resolved_model_file(&self) -> String {
-        let wanted = model_files(self.tier).minimax_model;
-        let dir = self.resolved_models_dir();
-        if dir.is_empty() {
-            return wanted.to_owned();
-        }
-        let diffusion = std::path::Path::new(&dir).join("diffusion_models");
-        if diffusion.join(wanted).exists() {
-            return wanted.to_owned();
-        }
-        for fallback in
-            ["minimax_h3_image_pruned_int8_convrot.safetensors", "minimax_h3_image_pruned_w4a8.safetensors", "minimax_h3_image_pruned_bf16.safetensors"]
-        {
-            if diffusion.join(fallback).exists() {
-                return fallback.to_owned();
-            }
-        }
-        wanted.to_owned()
+        MODELS_CANDIDATES
+            .iter()
+            .find(|c| std::path::Path::new(c).join("diffusion_models").exists())
+            .map(|c| c.to_string())
+            .unwrap_or_default()
     }
 }
 
 pub fn load() -> AiSettings {
-    settings_path().and_then(|path| std::fs::read_to_string(path).ok()).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    settings_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 pub fn save(settings: &AiSettings) -> Result<(), String> {
@@ -174,59 +142,24 @@ pub fn save(settings: &AiSettings) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| e.to_string())
 }
 
-/// 에이전트 업그레이드 요청을 남긴다. 에이전트(Muse)가 이 파일을 보고
-/// GPU 사양에 맞는 등급의 모델을 모델 폴더에 내려받은 뒤
-/// `ai-settings.json`의 `tier`를 올린다. 편집기는 다운로드하지 않는다.
-pub fn write_upgrade_request(vram_gb: Option<f32>) -> Result<PathBuf, String> {
-    let settings = load();
-    let recommended = vram_gb.map(ModelTier::recommended).unwrap_or(ModelTier::Balanced);
-    let files = model_files(recommended);
-    let dir = crate::ai_queue::queue_dir().ok_or("작업 폴더를 찾을 수 없어요")?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join("model-upgrade-request.json");
-    let body = serde_json::json!({
-        "kind": "model_upgrade",
-        "current_tier": settings.tier.label(),
-        "recommended_tier": recommended.label(),
-        "vram_gb": vram_gb,
-        "files": {
-            "diffusion_models": [files.minimax_model],
-            "text_encoders": [files.minimax_clip],
-            "vae": [files.minimax_vae],
-        },
-        "tela": {
-            "repo": "https://github.com/sfumato-ai/tela",
-            "windows_install": "irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex",
-            "serve": format!("tela serve --models <models_dir> --checkpoint <models_dir>/diffusion_models/{} --image-vae <models_dir>/vae/{} --listen 127.0.0.1:8765", settings.resolved_model_file(), settings.image_vae),
-            "existing_install_first": {"tela_candidates": TELA_CANDIDATES, "models_candidates": MODELS_CANDIDATES, "note": "Use an existing tela/models install first; do not duplicate-download."},
-            "license": "BUSL-1.1 (free under $1M revenue/funding; hosted API or >=$1M production needs commercial license)",
-        },
-        "minimax_files": {
-            "note": "MiniMax-H3-Image only. Agent downloads tela and models; minimal quantization by default.",
-            "diffusion_models": [files.minimax_model],
-            "text_encoders": [files.minimax_clip],
-            "vae": [files.minimax_vae],
-        },
-        "instruction": "First check for an existing tela/models install (candidates above) and use it. Otherwise install tela (Windows portable fatbin), download the MiniMax-H3-Image files for recommended_tier (minimal INT4/W4A8 by default), start tela serve on 127.0.0.1:8765, verify GET /health, then set tier in ai-settings.json. Keep minimal files as fallback.",
-    });
-    std::fs::write(&path, serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok(path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn default_is_minimal_quantization() {
-        assert_eq!(AiSettings::default().tier, ModelTier::Minimal);
-        assert!(model_files(ModelTier::Minimal).minimax_model.contains("w4a8"));
+    fn defaults_are_comfy_krea_moss() {
+        let s = AiSettings::default();
+        assert_eq!(s.backend, BackendKind::Comfy);
+        assert_eq!(s.comfy_port, 8188);
+        assert!(s.krea_model.contains("krea2_turbo"));
+        assert!(s.moss_edit_lora.contains("moss_image_edit_lora"));
     }
 
     #[test]
-    fn tier_recommendation_follows_vram() {
-        assert_eq!(ModelTier::recommended(8.0), ModelTier::Minimal);
-        assert_eq!(ModelTier::recommended(16.0), ModelTier::Balanced);
-        assert_eq!(ModelTier::recommended(24.0), ModelTier::Quality);
+    fn old_tela_settings_read_as_comfy() {
+        let s: AiSettings = serde_json::from_str(r#"{"backend":"tela","tela_port":8765,"minimax_lora":"x.safetensors"}"#).unwrap();
+        assert_eq!(s.backend, BackendKind::Comfy);
+        assert_eq!(s.comfy_port, 8188);
+        assert_eq!(s.lora, "x.safetensors");
     }
 }

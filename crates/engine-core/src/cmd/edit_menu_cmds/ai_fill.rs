@@ -1,4 +1,4 @@
-//! AI 지시: tela(MiniMax-H3-Image 전용) 생성·수정.
+//! AI 지시: ComfyUI + Krea 2(생성)·MOSS-Image Edit(수정).
 //! 빈 캔버스일 때만 텍스트로 바로 생성하고, 사진이 있는 전체 문서 지시와
 //! 선택 영역 수정은 전체 사진을 맥락으로 보내 편집한다. 선택 영역 결과는
 //! 선택 안쪽만 새 레이어로 합성한다.
@@ -17,21 +17,21 @@ pub(super) fn available(s: &Session) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// 생성형 확장·배경 제거·피사체 선택은 tela 전환으로 제거됐다.
+/// 생성형 확장·배경 제거·피사체 선택은 제거됐다.
 pub(super) fn expand_available(_s: &Session) -> std::result::Result<(), String> {
-    Err("Removed in the tela transition".into())
+    Err("Removed; use AI instruction instead".into())
 }
 pub(super) fn expand(_s: &mut Session, _params: &Value) -> Result<Value> {
-    Err(bad("edit.aiExpand", "Removed in the tela transition; use AI instruction instead"))
+    Err(bad("edit.aiExpand", "Removed; use AI instruction instead"))
 }
 pub(super) fn subject_available(_s: &Session) -> std::result::Result<(), String> {
-    Err("Removed in the tela transition".into())
+    Err("Removed; use AI instruction instead".into())
 }
 pub(super) fn remove_background(_s: &mut Session, _params: &Value) -> Result<Value> {
-    Err(bad("edit.aiRemoveBackground", "Removed in the tela transition; use AI instruction instead"))
+    Err(bad("edit.aiRemoveBackground", "Removed; use AI instruction instead"))
 }
 pub(super) fn select_subject(_s: &mut Session, _params: &Value) -> Result<Value> {
-    Err(bad("edit.aiSelectSubject", "Removed in the tela transition"))
+    Err(bad("edit.aiSelectSubject", "Removed; use AI instruction instead"))
 }
 
 pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
@@ -44,14 +44,11 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
         }
     }
     let mut settings = crate::ai_settings::load();
-    if let Some(tier) = params["tier"].as_str().and_then(crate::ai_settings::ModelTier::from_label) {
-        settings.tier = tier;
-    }
     if let Some(lora) = params["lora"].as_str() {
-        settings.minimax_lora = if lora == "none" { String::new() } else { lora.to_owned() };
+        settings.lora = if lora == "none" { String::new() } else { lora.to_owned() };
     }
     if let Some(strength) = params["loraStrength"].as_f64() {
-        settings.minimax_lora_strength = strength as f32;
+        settings.lora_strength = strength as f32;
     }
     let prompt = params["prompt"].as_str().map(str::trim).filter(|v| !v.is_empty())
         .unwrap_or("Seamless continuation of the surrounding background, matching lighting and texture").to_owned();
@@ -288,27 +285,19 @@ fn edit_fill(
         let (src, dst) = ((sh - 1) * width * 4, y * width * 4);
         rgba.copy_within(src..src + width * 4, dst);
     }
-    ctx.progress(0.15, "tela가 생성 중");
+    ctx.progress(0.15, "ComfyUI가 생성 중");
     let seed = if settings.seed != 0 { settings.seed } else { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64 };
     let encoded = encode_rgba(width as u32, height as u32, &rgba)?;
-    // 실측(2026-12-17, 실제 사진): H3-Image 체크포인트의 canvas+mask
-    // inpainting은 한국어·영어 모두 지시를 반영하지 못했고, 마스크 없는
-    // reference edit + 영어 결과 묘사만 선글라스를 만들었다. 그래서 선택
-    // 영역도 전체 사진 reference edit로 보내고, 결과는 선택 안쪽만 합성해
-    // 바깥 픽셀을 지킨다. 한국어 짧은 지시는 영어 틀 안에 넣어도 반영되지
-    // 않아, 변화 없음 검수에서 걸러 영어 묘사를 안내한다.
-    let mask_png: Option<Vec<u8>> = None;
-    if let Some(persist_id) = persist_id {
-        crate::ai_queue::save_input_png(persist_id, &encoded);
-    }
-    // 공식 프롬프트 규칙: 영어로, 최종 결과 장면을 묘사하고, 지시문 자체를
-    // 글자로 그리지 않는다. 사용자 지시는 그 안에 그대로 넣는다.
-    let instruction = format!(
-        "The same photograph as <Picture 1>, identical framing, pose, lighting and background, with this change applied: {prompt}. Photorealistic detail, natural skin texture, seamless blending. No text, captions or labels in the image unless the change explicitly asks for text."
-    );
+    // MOSS-Image Edit 공식 프롬프트 형식: 바꿀 것만 적고 나머지는 유지하라고
+    // 붙인다. "Change only X to Y. Keep ... unchanged." (ComfyUI 템플릿 문서)
+    let instruction = if prompt.to_ascii_lowercase().contains("keep ") {
+        prompt.to_owned()
+    } else {
+        format!("{prompt}. Keep the character, face, hair, pose, background and composition unchanged.")
+    };
     let generated = crate::ai_backend::generate(settings, &crate::ai_backend::GenerateRequest {
-        prompt: &instruction, image_png: Some(&encoded), mask_png: mask_png.as_deref(), reference_png: reference,
-        width, height, seed, lora: &settings.minimax_lora, lora_strength: settings.minimax_lora_strength,
+        prompt: &instruction, image_png: Some(&encoded), reference_png: reference,
+        width, height, seed, lora: &settings.lora, lora_strength: settings.lora_strength,
     }).map_err(|e| bad(CMD, e))?;
     let decoder = png::Decoder::new(std::io::Cursor::new(generated));
     let mut reader = decoder.read_info().map_err(network_error)?;
@@ -349,7 +338,7 @@ fn edit_fill(
             }
         }
         if counted > 0 && diff_sum / counted as f64 <= 1.0 / 255.0 && (changed as f64) < counted as f64 * 0.001 {
-            return Err(bad(CMD, "tela 결과가 원본과 거의 같아 지시가 반영되지 않았어요. 결과를 영어로 묘사해 다시 시도해 주세요 (예: red-tinted sunglasses with a black frame). 오른쪽 Muse 패널에 번역을 맡겨도 돼요."));
+            return Err(bad(CMD, "ComfyUI 결과가 원본과 거의 같아 지시가 반영되지 않았어요. 바꿀 것을 영어로 적어 다시 시도해 주세요 (예: Add red-tinted sunglasses with a black frame over her eyes). 오른쪽 Muse 패널에 번역을 맡겨도 돼요."));
         }
     }
     let alpha = if whole_document {
@@ -400,7 +389,7 @@ fn is_blank_canvas(doc: &Document) -> bool {
     true
 }
 
-/// 빈 캔버스 생성: MiniMax H3 Image(tela)로 바로 생성해 문서 전체
+/// 빈 캔버스 생성: Krea 2 Turbo로 바로 생성해 문서 전체
 /// 크기 레이어로 얹는다. 사진이 있는 문서는 여기로 오지 않는다.
 fn generate_fill(
     doc: &Document,
@@ -420,16 +409,16 @@ fn generate_fill(
     let width = ((dw as f32 * scale).round() as usize).clamp(512, 2048).next_multiple_of(32);
     let height = ((dh as f32 * scale).round() as usize).clamp(512, 2048).next_multiple_of(32);
     let seed = if settings.seed != 0 { settings.seed } else { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64 };
-    ctx.progress(0.15, "tela가 생성 중");
+    ctx.progress(0.15, "ComfyUI가 생성 중");
     let generated = crate::ai_backend::generate(settings, &crate::ai_backend::GenerateRequest {
-        prompt, image_png: None, mask_png: None, reference_png: reference,
-        width, height, seed, lora: &settings.minimax_lora, lora_strength: settings.minimax_lora_strength,
+        prompt, image_png: None, reference_png: reference,
+        width, height, seed, lora: &settings.lora, lora_strength: settings.lora_strength,
     }).map_err(|e| bad(CMD, e))?;
     let decoder = png::Decoder::new(std::io::Cursor::new(generated));
     let mut reader = decoder.read_info().map_err(network_error)?;
     let info = reader.info();
     if info.bit_depth != png::BitDepth::Eight || !matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba) {
-        return Err(bad(CMD, "tela returned an unexpected image format"));
+        return Err(bad(CMD, "ComfyUI returned an unexpected image format"));
     }
     let (out_w, out_h) = (info.width as usize, info.height as usize);
     let mut bytes = vec![0; reader.output_buffer_size().ok_or_else(|| bad(CMD, "Invalid result buffer size"))?];
@@ -463,7 +452,7 @@ fn encode_rgba(w: u32, h: u32, data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn network_error(error: impl std::fmt::Display) -> EngineError {
-    bad(CMD, format!("tela: {error}"))
+    bad(CMD, format!("ComfyUI: {error}"))
 }
 
 #[cfg(test)]

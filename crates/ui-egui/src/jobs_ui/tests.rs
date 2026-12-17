@@ -85,7 +85,7 @@ fn escape_does_not_cancel_a_running_ai_job() {
                 "AI 지시: 테스트",
                 true,
                 move |ctx| {
-                    ctx.progress(0.4, "tela가 생성 중");
+                    ctx.progress(0.4, "ComfyUI가 생성 중");
                     while !gate.load(Ordering::Relaxed) {
                         ctx.check()?;
                         std::thread::sleep(Duration::from_millis(1));

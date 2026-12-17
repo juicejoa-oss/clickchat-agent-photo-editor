@@ -1,10 +1,10 @@
 //! 오른쪽 Muse 패널: muse.ai 내장 웹뷰(Windows WebView2 자식 창)와
 //! AI 백엔드·모델 설정. 웹뷰 사용자 데이터 폴더를 영속시켜 로그인 유지.
-//! 생성은 tela 127.0.0.1:8765 OpenAI 호환 API + MiniMax-H3-Image만 쓴다.
+//! 생성은 ComfyUI(127.0.0.1:8188) + Krea 2 Turbo, 수정은 MOSS-Image Edit다.
 
 use std::sync::{Arc, Mutex};
 
-use photocraft_engine::ai_settings::{AiSettings, BackendKind, ModelTier, model_files};
+use photocraft_engine::ai_settings::{AiSettings, BackendKind};
 
 #[derive(Default)]
 struct PanelState {
@@ -134,7 +134,7 @@ pub fn show(ui: &mut egui::Ui) {
             let mut changed = false;
             ui.horizontal(|ui| {
                 ui.label(crate::i18n::t2("Backend", "백엔드"));
-                for (kind, label) in [(BackendKind::Tela, "tela + MiniMax-H3-Image")] {
+                for (kind, label) in [(BackendKind::Comfy, "ComfyUI · Krea 2 + MOSS-Image Edit")] {
                     if ui.selectable_label(settings.backend == kind, label).clicked() {
                         settings.backend = kind;
                         changed = true;
@@ -142,54 +142,41 @@ pub fn show(ui: &mut egui::Ui) {
                 }
             });
             ui.label(crate::i18n::t2(
-                "tela = MiniMax-H3-Image only, OpenAI-compatible API on 127.0.0.1:8765.",
-                "tela = MiniMax-H3-Image 전용, 127.0.0.1:8765 OpenAI 호환 API예요.",
+                "Generation uses Krea 2 Turbo; photo edits use MOSS-Image Edit. Existing ComfyUI and models are reused.",
+                "생성은 Krea 2 Turbo, 사진 수정은 MOSS-Image Edit를 써요. 기존 ComfyUI와 모델을 그대로 재사용해요.",
             ));
             ui.horizontal(|ui| {
-                ui.label(crate::i18n::t2("Quantization", "양자화 등급"));
-                for (tier, label) in [
-                    (ModelTier::Minimal, crate::i18n::t2("Minimal", "최소")),
-                    (ModelTier::Balanced, crate::i18n::t2("Balanced", "균형")),
-                    (ModelTier::Quality, crate::i18n::t2("Quality", "품질")),
-                ] {
-                    if ui.selectable_label(settings.tier == tier, label).clicked() {
-                        settings.tier = tier;
-                        changed = true;
-                    }
-                }
-            });
-            ui.label(crate::i18n::t2(
-                "Minimal quantization is the default for low-spec PCs. Your agent can download a higher tier and upgrade.",
-                "사양이 낮은 PC를 위해 최소 양자화가 기본이에요. 에이전트가 상위 등급을 받아 업그레이드할 수 있어요.",
-            ));
-            ui.horizontal(|ui| {
-                ui.label("tela");
-                changed |= ui.text_edit_singleline(&mut settings.tela_path).changed();
+                ui.label("ComfyUI");
+                changed |= ui.text_edit_singleline(&mut settings.comfy_dir).changed();
             });
             ui.horizontal(|ui| {
-                ui.label(crate::i18n::t2("tela port", "tela 포트"));
-                changed |= ui.add(egui::DragValue::new(&mut settings.tela_port).range(1..=65535)).changed();
+                ui.label(crate::i18n::t2("ComfyUI port", "ComfyUI 포트"));
+                changed |= ui.add(egui::DragValue::new(&mut settings.comfy_port).range(1..=65535)).changed();
             });
             ui.horizontal(|ui| {
                 ui.label("LoRA");
-                changed |= ui.text_edit_singleline(&mut settings.minimax_lora).changed();
+                changed |= ui.text_edit_singleline(&mut settings.lora).changed();
             });
             ui.horizontal(|ui| {
                 ui.label(crate::i18n::t2("LoRA strength", "LoRA 강도"));
-                changed |= ui.add(egui::Slider::new(&mut settings.minimax_lora_strength, 0.0..=2.0)).changed();
+                changed |= ui.add(egui::Slider::new(&mut settings.lora_strength, 0.0..=2.0)).changed();
             });
-            let files = model_files(settings.tier);
-            ui.collapsing(crate::i18n::t2("MiniMax model files (agent downloads)", "MiniMax 모델 파일 (에이전트 다운로드)"), |ui| {
-                ui.label(format!("diffusion_models/{}", files.minimax_model));
-                ui.label(format!("text_encoders/{}", files.minimax_clip));
-                ui.label(format!("vae/{}", files.minimax_vae));
+            ui.collapsing(crate::i18n::t2("Model files", "모델 파일"), |ui| {
+                for (label, field) in [
+                    ("Krea 2", &mut settings.krea_model),
+                    ("Krea CLIP", &mut settings.krea_clip),
+                    ("Krea VAE", &mut settings.krea_vae),
+                    ("MOSS", &mut settings.moss_model),
+                    ("MOSS CLIP", &mut settings.moss_clip),
+                    ("MOSS VAE", &mut settings.moss_vae),
+                    ("MOSS Edit LoRA", &mut settings.moss_edit_lora),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        changed |= ui.text_edit_singleline(field).changed();
+                    });
+                }
             });
-            if ui.button(crate::i18n::t2("Ask agent to upgrade models", "에이전트에게 모델 업그레이드 요청")).clicked() {
-                st.note = match photocraft_engine::ai_settings::write_upgrade_request(None) {
-                    Ok(path) => format!("{}: {}", crate::i18n::t2("Upgrade request saved", "업그레이드 요청 저장됨"), path.display()),
-                    Err(e) => e,
-                };
-            }
             if !st.note.is_empty() {
                 ui.label(&st.note);
             }
