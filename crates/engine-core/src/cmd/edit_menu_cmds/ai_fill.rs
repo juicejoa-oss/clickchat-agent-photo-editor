@@ -12,26 +12,26 @@ const CMD: &str = "edit.aiFill";
 pub(super) fn available(s: &Session) -> std::result::Result<(), String> {
     let doc = &s.active().ok_or("Open a document first")?.doc;
     if doc.pixel_format().mode != PixelFormat::RGBA8.mode || doc.depth != PixelFormat::RGBA8.sample {
-        return Err("AI instruction requires an 8-bit RGB document".into());
+        return Err("Marking requires an 8-bit RGB document".into());
     }
     Ok(())
 }
 
 /// 생성형 확장·배경 제거·피사체 선택은 제거됐다.
 pub(super) fn expand_available(_s: &Session) -> std::result::Result<(), String> {
-    Err("Removed; use AI instruction instead".into())
+    Err("Removed; mark the area and ask Muse instead".into())
 }
 pub(super) fn expand(_s: &mut Session, _params: &Value) -> Result<Value> {
-    Err(bad("edit.aiExpand", "Removed; use AI instruction instead"))
+    Err(bad("edit.aiExpand", "Removed; mark the area and ask Muse instead"))
 }
 pub(super) fn subject_available(_s: &Session) -> std::result::Result<(), String> {
-    Err("Removed; use AI instruction instead".into())
+    Err("Removed; mark the area and ask Muse instead".into())
 }
 pub(super) fn remove_background(_s: &mut Session, _params: &Value) -> Result<Value> {
-    Err(bad("edit.aiRemoveBackground", "Removed; use AI instruction instead"))
+    Err(bad("edit.aiRemoveBackground", "Removed; mark the area and ask Muse instead"))
 }
 pub(super) fn select_subject(_s: &mut Session, _params: &Value) -> Result<Value> {
-    Err(bad("edit.aiSelectSubject", "Removed; use AI instruction instead"))
+    Err(bad("edit.aiSelectSubject", "Removed; mark the area and ask Muse instead"))
 }
 
 pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
@@ -50,11 +50,17 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
     if let Some(strength) = params["loraStrength"].as_f64() {
         settings.lora_strength = strength as f32;
     }
-    let prompt = params["prompt"].as_str().map(str::trim).filter(|v| !v.is_empty())
-        .unwrap_or("Seamless continuation of the surrounding background, matching lighting and texture").to_owned();
+    let prompt = params["prompt"]
+        .as_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("Seamless continuation of the surrounding background, matching lighting and texture")
+        .to_owned();
     let prompt = if prompt.eq_ignore_ascii_case("remove") {
         "Remove the main object in the selected area, including its shadow. Reconstruct the background behind it.".to_owned()
-    } else { prompt };
+    } else {
+        prompt
+    };
     let reference = match params["referencePng"].as_str().filter(|value| !value.is_empty()) {
         Some(value) if value.len() <= 12 * 1024 * 1024 => {
             let bytes = base64::engine::general_purpose::STANDARD.decode(value).map_err(|_| bad(CMD, "Invalid reference image"))?;
@@ -81,7 +87,9 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
         let mut owned = (*doc).clone();
         owned.selection = Some(Surface::with_default(PixelFormat::GRAY8, &[1.0]));
         std::sync::Arc::new(owned)
-    } else { doc };
+    } else {
+        doc
+    };
     let doc_id = doc.id;
     let apply_label = label.clone();
     let work_persist_id = crate::ai_queue::create(crate::ai_queue::NewAiJob {
@@ -96,8 +104,7 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
             let b = doc.bounds();
             Some([b.x0, b.y0, b.x1, b.y1])
         } else {
-            doc.selection.as_ref().map(|mask| mask.content_bounds().intersect(&doc.bounds()))
-                .filter(|b| !b.is_empty()).map(|b| [b.x0, b.y0, b.x1, b.y1])
+            doc.selection.as_ref().map(|mask| mask.content_bounds().intersect(&doc.bounds())).filter(|b| !b.is_empty()).map(|b| [b.x0, b.y0, b.x1, b.y1])
         },
         reference_png: reference.clone(),
     });
@@ -117,8 +124,8 @@ pub(super) fn fill(s: &mut Session, params: &Value) -> Result<Value> {
             edit_fill(&doc, selection, bounds, whole_document, &settings, &prompt, reference.as_deref(), softness, max_side, ctx, work_persist_id.as_deref())
         },
         move |s, (rect, pixels)| {
-            let index = s.documents().iter().position(|st| st.doc.id == doc_id)
-                .ok_or_else(|| bad(CMD, "The document was closed before the AI job finished"))?;
+            let index =
+                s.documents().iter().position(|st| st.doc.id == doc_id).ok_or_else(|| bad(CMD, "The document was closed before the AI job finished"))?;
             let previous = s.active_index();
             s.set_active(index);
             let outcome = s.edit(&apply_label, |doc, active| {
@@ -150,15 +157,7 @@ fn context_size(doc_w: usize, doc_h: usize, max_side: f32) -> (usize, usize, usi
 /// 남아 원본이 그대로 보인다 (경계 밖으로 페더링이 번지지 않는다).
 /// `planes`는 채널별 평면(각 `width * height`), 샘플링은 문서 좌표를
 /// 맥락본 좌표로 매핑한다.
-fn composite_patch(
-    planes: &[Vec<f32>; 3],
-    width: usize,
-    sw: usize,
-    sh: usize,
-    doc_rect: Rect,
-    patch: Rect,
-    alpha: &[f32],
-) -> Vec<f32> {
+fn composite_patch(planes: &[Vec<f32>; 3], width: usize, sw: usize, sh: usize, doc_rect: Rect, patch: Rect, alpha: &[f32]) -> Vec<f32> {
     let (dw, dh) = (doc_rect.width() as f32, doc_rect.height() as f32);
     let (pw, ph) = (patch.width() as usize, patch.height() as usize);
     let sample = |plane: &[f32], doc_x: i32, doc_y: i32| {
@@ -286,7 +285,11 @@ fn edit_fill(
         rgba.copy_within(src..src + width * 4, dst);
     }
     ctx.progress(0.15, "ComfyUI가 생성 중");
-    let seed = if settings.seed != 0 { settings.seed } else { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64 };
+    let seed = if settings.seed != 0 {
+        settings.seed
+    } else {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64
+    };
     let encoded = encode_rgba(width as u32, height as u32, &rgba)?;
     // MOSS-Image Edit 공식 프롬프트 형식: 바꿀 것만 적고 나머지는 유지하라고
     // 붙인다. "Change only X to Y. Keep ... unchanged." (ComfyUI 템플릿 문서)
@@ -295,16 +298,24 @@ fn edit_fill(
     } else {
         format!("{prompt}. Keep the character, face, hair, pose, background and composition unchanged.")
     };
-    let generated = crate::ai_backend::generate(settings, &crate::ai_backend::GenerateRequest {
-        prompt: &instruction, image_png: Some(&encoded), reference_png: reference,
-        width, height, seed, lora: &settings.lora, lora_strength: settings.lora_strength,
-    }).map_err(|e| bad(CMD, e))?;
+    let generated = crate::ai_backend::generate(
+        settings,
+        &crate::ai_backend::GenerateRequest {
+            prompt: &instruction,
+            image_png: Some(&encoded),
+            reference_png: reference,
+            width,
+            height,
+            seed,
+            lora: &settings.lora,
+            lora_strength: settings.lora_strength,
+        },
+    )
+    .map_err(|e| bad(CMD, e))?;
     let decoder = png::Decoder::new(std::io::Cursor::new(generated));
     let mut reader = decoder.read_info().map_err(network_error)?;
     let info = reader.info();
-    if info.bit_depth != png::BitDepth::Eight
-        || !matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba)
-    {
+    if info.bit_depth != png::BitDepth::Eight || !matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba) {
         return Err(bad(CMD, "The backend returned an unexpected image format"));
     }
     let (out_w, out_h) = (info.width as usize, info.height as usize);
@@ -338,7 +349,10 @@ fn edit_fill(
             }
         }
         if counted > 0 && diff_sum / counted as f64 <= 1.0 / 255.0 && (changed as f64) < counted as f64 * 0.001 {
-            return Err(bad(CMD, "ComfyUI 결과가 원본과 거의 같아 지시가 반영되지 않았어요. 바꿀 것을 영어로 적어 다시 시도해 주세요 (예: Add red-tinted sunglasses with a black frame over her eyes). 오른쪽 Muse 패널에 번역을 맡겨도 돼요."));
+            return Err(bad(
+                CMD,
+                "ComfyUI 결과가 원본과 거의 같아 지시가 반영되지 않았어요. 바꿀 것을 영어로 적어 다시 시도해 주세요 (예: Add red-tinted sunglasses with a black frame over her eyes). 오른쪽 Muse 패널에 번역을 맡겨도 돼요.",
+            ));
         }
     }
     let alpha = if whole_document {
@@ -408,12 +422,26 @@ fn generate_fill(
     let scale = (1024.0 / dw.min(dh) as f32).max(1.0).min(2048.0 / dw.max(dh) as f32);
     let width = ((dw as f32 * scale).round() as usize).clamp(512, 2048).next_multiple_of(32);
     let height = ((dh as f32 * scale).round() as usize).clamp(512, 2048).next_multiple_of(32);
-    let seed = if settings.seed != 0 { settings.seed } else { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64 };
+    let seed = if settings.seed != 0 {
+        settings.seed
+    } else {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64
+    };
     ctx.progress(0.15, "ComfyUI가 생성 중");
-    let generated = crate::ai_backend::generate(settings, &crate::ai_backend::GenerateRequest {
-        prompt, image_png: None, reference_png: reference,
-        width, height, seed, lora: &settings.lora, lora_strength: settings.lora_strength,
-    }).map_err(|e| bad(CMD, e))?;
+    let generated = crate::ai_backend::generate(
+        settings,
+        &crate::ai_backend::GenerateRequest {
+            prompt,
+            image_png: None,
+            reference_png: reference,
+            width,
+            height,
+            seed,
+            lora: &settings.lora,
+            lora_strength: settings.lora_strength,
+        },
+    )
+    .map_err(|e| bad(CMD, e))?;
     let decoder = png::Decoder::new(std::io::Cursor::new(generated));
     let mut reader = decoder.read_info().map_err(network_error)?;
     let info = reader.info();
@@ -439,7 +467,6 @@ fn generate_fill(
     Ok((rect, pixels))
 }
 
-
 fn encode_rgba(w: u32, h: u32, data: &[u8]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, w, h);
@@ -453,6 +480,220 @@ fn encode_rgba(w: u32, h: u32, data: &[u8]) -> Result<Vec<u8>> {
 
 fn network_error(error: impl std::fmt::Display) -> EngineError {
     bad(CMD, format!("ComfyUI: {error}"))
+}
+
+// ── 에이전트 교환: 편집기는 지목만, 지시는 에이전트에게 ─────────────────────
+// 사용자는 영역을 클릭해 지목·체크만 한다. 지시 입력창·AI 설정은 편집기에
+// 없다. 지목 체크를 누르면 전체 사진 맥락본(input.png)·마스크(mask.png)·
+// job.json이 교환 폴더 inbox에 남고, 에이전트(뮤즈)가 메인 채팅 지시를 받아
+// ComfyUI(Krea 2 생성·MOSS 수정)로 처리해 output/<id>/result.png를 넣으면
+// "결과 가져오기"가 선택 안쪽만 새 레이어로 합성한다.
+
+fn render_context(doc: &Document, whole_document: bool) -> Result<(Vec<u8>, Vec<u8>, usize, usize)> {
+    let doc_rect = doc.bounds();
+    let (dw, dh) = (doc_rect.width() as usize, doc_rect.height() as usize);
+    if dw == 0 || dh == 0 {
+        return Err(bad(CMD, "The document is empty"));
+    }
+    let (sw, sh, width, height, _scale) = context_size(dw, dh, 2048.0);
+    let mut rgba = vec![0u8; width * height * 4];
+    let mut mask_rgba = vec![0u8; width * height * 4];
+    for pixel in mask_rgba.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    let rows_per_chunk = (256 * sh / dh).clamp(1, sh);
+    let mut out_y = 0;
+    while out_y < sh {
+        let chunk_end = (out_y + rows_per_chunk).min(sh);
+        let src_y0 = (out_y * dh).div_ceil(sh);
+        let src_y1 = (chunk_end * dh).div_ceil(sh).max(src_y0 + 1).min(dh);
+        let band = Rect { x0: doc_rect.x0, y0: doc_rect.y0 + src_y0 as i32, x1: doc_rect.x1, y1: doc_rect.y0 + src_y1 as i32 };
+        let image = photocraft_compose::render(doc, band);
+        if image.px.len() != dw * (src_y1 - src_y0) {
+            return Err(bad(CMD, "Could not render the document"));
+        }
+        let cover = if whole_document {
+            vec![1.0; dw * (src_y1 - src_y0)]
+        } else {
+            let selection = doc.selection.as_ref().ok_or_else(|| bad(CMD, "No selection"))?;
+            crate::content_sampling::read_window_mask(selection, band, &|| false).ok_or(EngineError::Cancelled)?
+        };
+        for y in out_y..chunk_end {
+            let y0 = (y * dh).div_ceil(sh);
+            let y1 = (((y + 1) * dh).div_ceil(sh)).max(y0 + 1);
+            for x in 0..width {
+                let sx = x.min(sw - 1);
+                let x0 = (sx * dw).div_ceil(sw);
+                let x1 = (((sx + 1) * dw).div_ceil(sw)).max(x0 + 1);
+                let mut rgb = [0.0; 3];
+                let mut coverage = 0.0;
+                for yy in y0..y1 {
+                    for xx in x0..x1 {
+                        let pixel = image.px[(yy - src_y0) * dw + xx];
+                        for c in 0..3 {
+                            rgb[c] += pixel[c] * pixel[3] + 0.5 * (1.0 - pixel[3]);
+                        }
+                        coverage += cover[(yy - src_y0) * dw + xx];
+                    }
+                }
+                let count = ((x1 - x0) * (y1 - y0)) as f32;
+                let i = (y * width + x) * 4;
+                for c in 0..3 {
+                    rgba[i + c] = (255.0 * (rgb[c] / count).clamp(0.0, 1.0)).round() as u8;
+                }
+                rgba[i + 3] = 255;
+                if x < sw {
+                    let byte = (255.0 * (coverage / count).clamp(0.0, 1.0)).round() as u8;
+                    mask_rgba[i] = byte;
+                    mask_rgba[i + 1] = byte;
+                    mask_rgba[i + 2] = byte;
+                }
+            }
+        }
+        out_y = chunk_end;
+    }
+    for y in sh..height {
+        let (src, dst) = ((sh - 1) * width * 4, y * width * 4);
+        rgba.copy_within(src..src + width * 4, dst);
+    }
+    Ok((encode_rgba(width as u32, height as u32, &rgba)?, encode_rgba(width as u32, height as u32, &mask_rgba)?, width, height))
+}
+
+/// 지목 체크: 선택 영역(없으면 전체 문서)을 에이전트 inbox에 남긴다.
+/// 지시는 여기서 받지 않는다. 에이전트에게 채팅으로 넣는다.
+pub(super) fn mark_for_agent(s: &mut Session, _params: &Value) -> Result<Value> {
+    available(s).map_err(EngineError::Other)?;
+    let st = s.active().ok_or(EngineError::NoDocument)?;
+    let doc = &st.doc;
+    let bounds = doc.selection.as_ref().map(|m| m.content_bounds().intersect(&doc.bounds())).filter(|b| !b.is_empty());
+    let whole_document = bounds.is_none();
+    let patch = bounds.unwrap_or_else(|| doc.bounds());
+    let (input_png, mask_png, width, height) = render_context(doc, whole_document)?;
+    let exchange = crate::ai_queue::exchange_dir().ok_or_else(|| bad(CMD, "Agent exchange folder is unavailable"))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let id = format!("mark-{}-{}", now.as_millis(), std::process::id());
+    let dir = exchange.join("inbox").join(&id);
+    std::fs::create_dir_all(&dir).map_err(|e| bad(CMD, format!("Could not create mark folder: {e}")))?;
+    std::fs::write(dir.join("input.png"), &input_png).map_err(|e| bad(CMD, e.to_string()))?;
+    std::fs::write(dir.join("mask.png"), &mask_png).map_err(|e| bad(CMD, e.to_string()))?;
+    let job = json!({
+        "id": id,
+        "state": "marked",
+        "documentName": doc.name,
+        "documentPath": st.path,
+        "documentId": doc.id.0,
+        "bounds": [patch.x0, patch.y0, patch.x1, patch.y1],
+        "documentBounds": [doc.bounds().x0, doc.bounds().y0, doc.bounds().x1, doc.bounds().y1],
+        "wholeDocument": whole_document,
+        "blankCanvas": whole_document && is_blank_canvas(doc),
+        "contextWidth": width,
+        "contextHeight": height,
+        "createdAtMs": now.as_millis() as u64,
+    });
+    std::fs::write(dir.join("job.json"), serde_json::to_string_pretty(&job).unwrap_or_default()).map_err(|e| bad(CMD, e.to_string()))?;
+    Ok(json!({"jobId": id, "state": "marked", "wholeDocument": whole_document, "path": dir.to_string_lossy()}))
+}
+
+fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<[f32; 3]>)> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().map_err(network_error)?;
+    let info = reader.info();
+    if info.bit_depth != png::BitDepth::Eight || !matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba) {
+        return Err(bad(CMD, "Result image must be an 8-bit RGB/RGBA PNG"));
+    }
+    let (w, h) = (info.width as usize, info.height as usize);
+    let mut raw = vec![0; reader.output_buffer_size().ok_or_else(|| bad(CMD, "Invalid result buffer size"))?];
+    let frame = reader.next_frame(&mut raw).map_err(network_error)?;
+    let stride = frame.color_type.samples();
+    let pixels = raw.chunks_exact(stride).map(|p| [f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0]).collect();
+    Ok((w, h, pixels))
+}
+
+/// 결과 가져오기: 에이전트가 output에 넣은 결과를 선택 안쪽만 새 레이어로
+/// 합성한다. 마스크 밖 픽셀은 원본 그대로다 (경계 부드럽게 기본 0).
+pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Value> {
+    available(s).map_err(EngineError::Other)?;
+    let exchange = crate::ai_queue::exchange_dir().ok_or_else(|| bad(CMD, "Agent exchange folder is unavailable"))?;
+    let doc_name = s.active().ok_or(EngineError::NoDocument)?.doc.name.clone();
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(exchange.join("output")) {
+        for entry in entries.flatten() {
+            if entry.path().join("result.png").is_file() && entry.path().join("result.json").is_file() {
+                candidates.push(entry.path());
+            }
+        }
+    }
+    candidates.sort();
+    for dir in candidates {
+        let Ok(text) = std::fs::read_to_string(dir.join("result.json")) else { continue };
+        let Ok(meta) = serde_json::from_str::<Value>(&text) else { continue };
+        if meta["state"].as_str() == Some("imported") {
+            continue;
+        }
+        if let Some(name) = meta["documentName"].as_str().filter(|n| !n.is_empty())
+            && name != doc_name
+        {
+            continue;
+        }
+        let id = meta["id"].as_str().map(str::to_owned).unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        let whole_document = meta["wholeDocument"].as_bool() == Some(true);
+        let bounds = meta["bounds"].as_array().and_then(|a| {
+            Some(Rect { x0: a.first()?.as_i64()? as i32, y0: a.get(1)?.as_i64()? as i32, x1: a.get(2)?.as_i64()? as i32, y1: a.get(3)?.as_i64()? as i32 })
+        });
+        let result_bytes = std::fs::read(dir.join("result.png")).map_err(|e| bad(CMD, e.to_string()))?;
+        let (out_w, out_h, rgb) = decode_png(&result_bytes)?;
+        let doc = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
+        let doc_rect = doc.bounds();
+        let patch = if whole_document { doc_rect } else { bounds.unwrap_or(doc_rect).intersect(&doc_rect) };
+        if patch.is_empty() {
+            continue;
+        }
+        // 알파는 지목 당시 마스크 그대로. 없으면 선택 영역 전체를 쓴다.
+        let alpha = if whole_document {
+            vec![1.0; patch.width() as usize * patch.height() as usize]
+        } else if let Ok(mask_bytes) = std::fs::read(exchange.join("inbox").join(&id).join("mask.png"))
+            && let Ok((mw, mh, mask)) = decode_png(&mask_bytes)
+        {
+            let (pw, ph) = (patch.width() as usize, patch.height() as usize);
+            let mut alpha = vec![0.0; pw * ph];
+            for y in 0..ph {
+                for x in 0..pw {
+                    let doc_x = patch.x0 + x as i32;
+                    let doc_y = patch.y0 + y as i32;
+                    let mx = (((doc_x - doc_rect.x0) as f64 + 0.5) * mw as f64 / doc_rect.width() as f64).clamp(0.0, (mw - 1) as f64) as usize;
+                    let my = (((doc_y - doc_rect.y0) as f64 + 0.5) * mh as f64 / doc_rect.height() as f64).clamp(0.0, (mh - 1) as f64) as usize;
+                    alpha[y * pw + x] = mask[my * mw + mx][0];
+                }
+            }
+            alpha
+        } else {
+            vec![1.0; patch.width() as usize * patch.height() as usize]
+        };
+        let planes: [Vec<f32>; 3] = [rgb.iter().map(|p| p[0]).collect(), rgb.iter().map(|p| p[1]).collect(), rgb.iter().map(|p| p[2]).collect()];
+        let pixels = composite_patch(&planes, out_w, out_w, out_h, doc_rect, patch, &alpha);
+        let outcome = s.edit("뮤즈 결과", |doc, active| {
+            let mut layer = Layer::raster(doc.next_layer_name("뮤즈 결과"), PixelFormat::RGBA8);
+            let surface = layer.surface_mut().ok_or_else(|| bad(CMD, "Could not create the result layer"))?;
+            surface.write_region(patch, &pixels);
+            surface.prune();
+            let layer_id = doc.insert_above(None, layer);
+            *active = Some(layer_id);
+            Ok(layer_id)
+        })?;
+        // 같은 결과를 두 번 가져오지 않게 표시한다.
+        let mut meta = meta;
+        meta["state"] = json!("imported");
+        let _ = std::fs::write(dir.join("result.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
+        let inbox_job = exchange.join("inbox").join(&id).join("job.json");
+        if let Ok(text) = std::fs::read_to_string(&inbox_job)
+            && let Ok(mut job) = serde_json::from_str::<Value>(&text)
+        {
+            job["state"] = json!("imported");
+            let _ = std::fs::write(&inbox_job, serde_json::to_string_pretty(&job).unwrap_or_default());
+        }
+        return Ok(json!({"imported": 1, "jobId": id, "layer": outcome.0}));
+    }
+    Err(EngineError::Other("가져올 뮤즈 결과가 없어요. 지목 체크 후 뮤즈에게 지시를 넣어 주세요.".into()))
 }
 
 #[cfg(test)]

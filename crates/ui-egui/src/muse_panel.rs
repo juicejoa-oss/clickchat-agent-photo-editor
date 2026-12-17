@@ -1,16 +1,12 @@
 //! 오른쪽 Muse 패널: muse.ai 내장 웹뷰(Windows WebView2 자식 창)와
-//! AI 백엔드·모델 설정. 웹뷰 사용자 데이터 폴더를 영속시켜 로그인 유지.
-//! 생성은 ComfyUI(127.0.0.1:8188) + Krea 2 Turbo, 수정은 MOSS-Image Edit다.
+//! 웹뷰 사용자 데이터 폴더를 영속시켜 로그인 유지.
+//! 지시는 여기서 채팅으로 넣는다. 편집기에는 입력창·AI 설정이 없다.
 
 use std::sync::{Arc, Mutex};
-
-use photocraft_engine::ai_settings::{AiSettings, BackendKind};
 
 #[derive(Default)]
 struct PanelState {
     open: bool,
-    settings: Option<AiSettings>,
-    note: String,
 }
 
 fn state(ctx: &egui::Context) -> Arc<Mutex<PanelState>> {
@@ -108,9 +104,6 @@ pub fn show(ui: &mut egui::Ui) {
         .title_bar(false)
         .show(&ctx, |ui| {
             let Ok(mut st) = shared.lock() else { return };
-            if st.settings.is_none() {
-                st.settings = Some(photocraft_engine::ai_settings::load());
-            }
             ui.horizontal(|ui| {
                 ui.heading("Muse");
                 if ui.small_button("✕").clicked() {
@@ -118,72 +111,13 @@ pub fn show(ui: &mut egui::Ui) {
                 }
             });
             // muse.ai 내장 웹뷰 자리. 실제 WebView2 자식 창이 이 영역에 겹쳐 뜬다.
-            let web_height = (screen.height() * 0.52).max(280.0);
+            let web_height = (screen.height() - 64.0).max(280.0);
             let (web_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), web_height), egui::Sense::hover());
             let web_error = sync_webview(web_rect, st.open);
             if let Some(error) = web_error {
                 ui.label(egui::RichText::new(error).color(ui.visuals().error_fg_color));
                 if ui.button(crate::i18n::t2("Open Muse in a window instead", "대신 창으로 Muse 열기")).clicked() {
                     open_muse_window();
-                }
-            }
-            ui.separator();
-            ui.heading(crate::i18n::t2("AI backend & models", "AI 백엔드·모델"));
-            let Some(mut settings_owned) = st.settings.clone() else { return };
-            let settings = &mut settings_owned;
-            let mut changed = false;
-            ui.horizontal(|ui| {
-                ui.label(crate::i18n::t2("Backend", "백엔드"));
-                for (kind, label) in [(BackendKind::Comfy, "ComfyUI · Krea 2 + MOSS-Image Edit")] {
-                    if ui.selectable_label(settings.backend == kind, label).clicked() {
-                        settings.backend = kind;
-                        changed = true;
-                    }
-                }
-            });
-            ui.label(crate::i18n::t2(
-                "Generation uses Krea 2 Turbo; photo edits use MOSS-Image Edit. Existing ComfyUI and models are reused.",
-                "생성은 Krea 2 Turbo, 사진 수정은 MOSS-Image Edit를 써요. 기존 ComfyUI와 모델을 그대로 재사용해요.",
-            ));
-            ui.horizontal(|ui| {
-                ui.label("ComfyUI");
-                changed |= ui.text_edit_singleline(&mut settings.comfy_dir).changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label(crate::i18n::t2("ComfyUI port", "ComfyUI 포트"));
-                changed |= ui.add(egui::DragValue::new(&mut settings.comfy_port).range(1..=65535)).changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label("LoRA");
-                changed |= ui.text_edit_singleline(&mut settings.lora).changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label(crate::i18n::t2("LoRA strength", "LoRA 강도"));
-                changed |= ui.add(egui::Slider::new(&mut settings.lora_strength, 0.0..=2.0)).changed();
-            });
-            ui.collapsing(crate::i18n::t2("Model files", "모델 파일"), |ui| {
-                for (label, field) in [
-                    ("Krea 2", &mut settings.krea_model),
-                    ("Krea CLIP", &mut settings.krea_clip),
-                    ("Krea VAE", &mut settings.krea_vae),
-                    ("MOSS", &mut settings.moss_model),
-                    ("MOSS CLIP", &mut settings.moss_clip),
-                    ("MOSS VAE", &mut settings.moss_vae),
-                    ("MOSS Edit LoRA", &mut settings.moss_edit_lora),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        changed |= ui.text_edit_singleline(field).changed();
-                    });
-                }
-            });
-            if !st.note.is_empty() {
-                ui.label(&st.note);
-            }
-            if changed {
-                st.settings = Some(settings_owned.clone());
-                if let Err(e) = photocraft_engine::ai_settings::save(&settings_owned) {
-                    st.note = e;
                 }
             }
         });

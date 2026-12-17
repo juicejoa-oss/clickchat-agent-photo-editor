@@ -66,68 +66,68 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
 
     // 미니패널: 창 전체를 덮는 큐 상태 패널.
     let jobs: Vec<_> = app.session.jobs_with_recent().into_iter().filter(|job| job.command == "edit.aiFill").collect();
-    let waiting = jobs.iter().filter(|job| job.state == "running" && job.progress <= 0.2).count();
-    let running = jobs.iter().filter(|job| job.state == "running" && job.progress > 0.2).count();
-    let done = jobs.iter().filter(|job| job.state == "done").count();
-    let failed = jobs.iter().filter(|job| job.state == "failed").count();
+    let marks = photocraft_engine::ai_queue::list_marks();
+    let waiting = jobs.iter().filter(|job| job.state == "running" && job.progress <= 0.2).count() + marks.iter().filter(|m| m.state == "marked").count();
+    let running = jobs.iter().filter(|job| job.state == "running" && job.progress > 0.2).count() + marks.iter().filter(|m| m.state == "working").count();
+    let done = jobs.iter().filter(|job| job.state == "done").count() + marks.iter().filter(|m| matches!(m.state.as_str(), "done" | "imported")).count();
+    let failed = jobs.iter().filter(|job| job.state == "failed").count() + marks.iter().filter(|m| m.state == "failed").count();
     if running + waiting > 0 {
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
     let screen = ctx.content_rect();
-    egui::Area::new(egui::Id::unique("clickchat-mini-panel-area"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(&ctx, |ui| {
-            ui.painter().rect_filled(screen, 0.0, egui::Color32::from_rgb(24, 24, 28));
-            let mut panel = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(screen.shrink(16.0))
-                    .layout(egui::Layout::top_down(egui::Align::LEFT)),
-            );
-            panel.horizontal(|ui| {
-                ui.heading("PhotoJanMang");
-                ui.label(egui::RichText::new(crate::i18n::t2("Mini panel", "미니패널")).weak());
-            });
-            panel.add_space(6.0);
-            let summary = if crate::i18n::current().code() == "ko" {
-                format!("AI 작업  대기 {waiting} · 실행 {running} · 완료 {done}{}", if failed > 0 { format!(" · 실패 {failed}") } else { String::new() })
-            } else {
-                format!("AI jobs  queued {waiting} · running {running} · done {done}{}", if failed > 0 { format!(" · failed {failed}") } else { String::new() })
-            };
-            panel.label(egui::RichText::new(summary).size(16.0).strong());
-            if let Some(job) = jobs.iter().filter(|job| job.state == "running").max_by(|a, b| a.progress.total_cmp(&b.progress)) {
-                let fraction = job.progress.clamp(0.0, 1.0);
-                panel.add(egui::ProgressBar::new(fraction).desired_width(screen.width() - 32.0).text(format!("{:.0}%", (fraction * 100.0).floor())));
-            }
-            panel.add_space(4.0);
-            for job in jobs.iter().rev().take(5) {
-                let label = match job.state {
-                    "running" if job.progress <= 0.2 => crate::i18n::t2("Queued", "대기 중"),
-                    "running" => crate::i18n::t2("Running", "실행 중"),
-                    "done" => crate::i18n::t2("Done", "완료"),
-                    "failed" => crate::i18n::t2("Failed", "실패"),
-                    other => other,
-                };
-                panel.horizontal(|ui| {
-                    ui.label(egui::RichText::new(label).weak());
-                    ui.label(&job.label);
-                });
-            }
-            if jobs.is_empty() {
-                panel.label(crate::i18n::t2("No AI jobs yet.", "아직 AI 작업이 없어요."));
-            }
-            panel.add_space(10.0);
-            panel.horizontal(|ui| {
-                if ui.button(crate::i18n::t2("⛶ Full window", "⛶ 전체 화면")).clicked() {
-                    exit(&ctx, &mut st);
-                }
-                if ui.button(crate::i18n::t2("— Minimize", "— 최소화")).clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-                if ui.button(crate::i18n::t2("Maximize", "최대화")).clicked() {
-                    exit(&ctx, &mut st);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                }
-            });
+    egui::Area::new(egui::Id::unique("clickchat-mini-panel-area")).order(egui::Order::Foreground).fixed_pos(screen.min).show(&ctx, |ui| {
+        ui.painter().rect_filled(screen, 0.0, egui::Color32::from_rgb(24, 24, 28));
+        let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(screen.shrink(16.0)).layout(egui::Layout::top_down(egui::Align::LEFT)));
+        panel.horizontal(|ui| {
+            ui.heading("PhotoJanMang");
+            ui.label(egui::RichText::new(crate::i18n::t2("Mini panel", "미니패널")).weak());
         });
+        panel.add_space(6.0);
+        let summary = if crate::i18n::current().code() == "ko" {
+            format!("뮤즈 작업  지목 {waiting} · 실행 {running} · 완료 {done}{}", if failed > 0 { format!(" · 실패 {failed}") } else { String::new() })
+        } else {
+            format!("Muse jobs  marked {waiting} · running {running} · done {done}{}", if failed > 0 { format!(" · failed {failed}") } else { String::new() })
+        };
+        panel.label(egui::RichText::new(summary).size(16.0).strong());
+        if let Some(job) = jobs.iter().filter(|job| job.state == "running").max_by(|a, b| a.progress.total_cmp(&b.progress)) {
+            let fraction = job.progress.clamp(0.0, 1.0);
+            panel.add(egui::ProgressBar::new(fraction).desired_width(screen.width() - 32.0).text(format!("{:.0}%", (fraction * 100.0).floor())));
+        }
+        panel.add_space(4.0);
+        for job in jobs.iter().rev().take(5) {
+            let label = match job.state {
+                "running" if job.progress <= 0.2 => crate::i18n::t2("Queued", "대기 중"),
+                "running" => crate::i18n::t2("Running", "실행 중"),
+                "done" => crate::i18n::t2("Done", "완료"),
+                "failed" => crate::i18n::t2("Failed", "실패"),
+                other => other,
+            };
+            panel.horizontal(|ui| {
+                ui.label(egui::RichText::new(label).weak());
+                ui.label(&job.label);
+            });
+        }
+        for mark in marks.iter().rev().take(5) {
+            panel.horizontal(|ui| {
+                ui.label(egui::RichText::new(&mark.state).weak());
+                ui.label(&mark.document_name);
+            });
+        }
+        if jobs.is_empty() && marks.is_empty() {
+            panel.label(crate::i18n::t2("No marks yet.", "아직 지목한 영역이 없어요."));
+        }
+        panel.add_space(10.0);
+        panel.horizontal(|ui| {
+            if ui.button(crate::i18n::t2("⛶ Full window", "⛶ 전체 화면")).clicked() {
+                exit(&ctx, &mut st);
+            }
+            if ui.button(crate::i18n::t2("— Minimize", "— 최소화")).clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            if ui.button(crate::i18n::t2("Maximize", "최대화")).clicked() {
+                exit(&ctx, &mut st);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        });
+    });
 }

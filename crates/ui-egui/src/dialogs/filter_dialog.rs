@@ -260,7 +260,6 @@ pub fn has_dialog(command: &str) -> bool {
                 | "edit.definePattern"
                 | "select.convertToShape"
                 | "layer.new.artboardFromLayers"
-                | "edit.aiFill"
         ))
         && photocraft_engine::commands::find(command).is_some_and(|c| !Param::parse_list(c.params).is_empty())
 }
@@ -583,183 +582,6 @@ pub(crate) fn custom_shape_image(path: Option<&photocraft_doc::vector::Path>) ->
     image
 }
 
-/// 딸각 AI 지시 다이얼로그 행: 모델 선택 없이 지시·레퍼런스·경계 부드럽게만 묻는다.
-/// 확인(OK)하면 작업이 큐에 들어가고 다이얼로그는 닫힌다. 완료를 기다리지 않는다.
-#[cfg(not(target_arch = "wasm32"))]
-fn ai_fill_rows(app: &PhotocraftApp, params: &mut Vec<Param>) {
-    params.retain(|p| !matches!(p.key.as_str(), "model" | "referencePng"));
-    // 모델·양자화·LoRA 설정 행. 기본은 최소 양자화, MiniMax는 직접 다운로드.
-    for param in params.iter_mut() {
-        match param.key.as_str() {
-            "mode" => {
-                *param = Param::new("mode", Label::from(crate::i18n::t2("Model", "모델")), ParamKind::choice(
-                    vec![
-                        ("auto".into(), Label::from(crate::i18n::t2("Auto (generate / edit)", "자동 (생성/수정)"))),
-                        ("minimax".into(), Label::from("MiniMax H3 Image")),
-                    ],
-                    Some("auto".into()),
-                ));
-            }
-            "tier" => {
-                *param = Param::new("tier", Label::from(crate::i18n::t2("Quantization", "양자화 등급")), ParamKind::choice(
-                    vec![
-                        ("minimal".into(), Label::from(crate::i18n::t2("Minimal (default)", "최소 (기본)"))),
-                        ("balanced".into(), Label::from(crate::i18n::t2("Balanced", "균형"))),
-                        ("quality".into(), Label::from(crate::i18n::t2("Quality", "품질"))),
-                    ],
-                    Some("minimal".into()),
-                ));
-            }
-            "lora" => {
-                *param = Param::new("lora", Label::from("LoRA"), ParamKind::text(""));
-            }
-            "loraStrength" => {
-                param.label = Label::from(crate::i18n::t2("LoRA strength", "LoRA 강도"));
-            }
-            _ => {}
-        }
-    }
-    for param in params.iter_mut() {
-        match param.key.as_str() {
-            "quality" => {
-                *param = Param::new("quality", Label::from(crate::i18n::t2("Quality", "품질")), ParamKind::choice(
-                    vec![("fast".into(), Label::from(crate::i18n::t2("Fast", "빠르게"))), ("detail".into(), Label::from(crate::i18n::t2("Detailed", "자세히")))],
-                    Some("detail".into()),
-                ));
-            }
-            "prompt" => {
-                *param = Param::new("prompt", Label::from(crate::i18n::t2("Instruction", "지시")), ParamKind::text("")).not_remembered();
-            }
-            "softness" => {
-                // 기본값 0 결정이 옛 저장값(8)에 덮이지 않게 기억하지 않는다.
-                param.label = Label::from(crate::i18n::t2("Feather edge", "경계 부드럽게"));
-                *param = param.clone().not_remembered();
-            }
-            "wholeDocument" => {
-                // 선택 유무에 따라 열릴 때마다 정해지므로 기억하지 않는다.
-                param.label = Label::from(crate::i18n::t2("Whole document", "전체 문서"));
-                *param = param.clone().not_remembered();
-            }
-            _ => {}
-        }
-    }
-    let gate = app.session.authorize.or(app.services.automation_authorize);
-    let saved = &app.session.prefs().general;
-    let prompts = saved.ai_fill_recent_prompts.clone();
-    let references = saved.ai_fill_recent_references.clone();
-    params.push(Param::custom("recentPrompts", Label::Empty, move |ui, fields, _| {
-        ui.add_enabled_ui(!prompts.is_empty(), |ui| {
-            ui.menu_button(crate::i18n::t2("Recent instructions", "최근 지시"), |ui| {
-                for prompt in &prompts {
-                    let title: String = prompt.chars().take(60).collect();
-                    if ui.button(title).on_hover_text(prompt).clicked() {
-                        fields.set("prompt", prompt.clone());
-                        ui.close();
-                    }
-                }
-            })
-        }).response
-    }).not_remembered());
-    params.push(Param::new("referencePath", Label::from(crate::i18n::t2("Reference image", "레퍼런스 이미지")), ParamKind::text(""))
-        .browse(PathKind::open_file(&["png", "jpg", "jpeg", "webp"]))
-        .not_remembered());
-    let cache = std::sync::Mutex::new((String::new(), Ok(None::<egui::TextureHandle>)));
-    params.push(Param::custom("referencePreview", Label::Empty, move |ui, fields, _| {
-        if !references.is_empty() {
-            ui.menu_button(crate::i18n::t2("Recent references", "최근 레퍼런스"), |ui| {
-                for path in &references {
-                    let name = std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
-                    if ui.button(name).on_hover_text(path).clicked() {
-                        fields.set("referencePath", path.clone());
-                        ui.close();
-                    }
-                }
-            });
-        }
-        let path = fields.text("referencePath").unwrap_or_default();
-        let Ok(mut cache) = cache.lock() else { return ui.label(crate::i18n::t2("Reference preview unavailable", "레퍼런스 미리보기를 쓸 수 없어요")); };
-        if cache.0 != path {
-            cache.0 = path.to_owned();
-            cache.1 = if path.is_empty() { Ok(None) } else {
-                reference_image(path, gate).map(|image| Some(ui.ctx().load_texture(
-                    "ai-fill-reference", egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.data()),
-                    egui::TextureOptions::LINEAR,
-                )))
-            };
-        }
-        match &cache.1 {
-            Ok(Some(texture)) => ui.horizontal(|ui| {
-                let size = texture.size_vec2();
-                ui.image((texture.id(), size * (72.0 / size.x.max(size.y)).min(1.0)));
-                if ui.button(crate::i18n::t2("Insert @image1", "@image1 넣기")).clicked() {
-                    let prompt = fields.text("prompt").unwrap_or_default().trim_end();
-                    fields.set("prompt", if prompt.is_empty() { "@image1".to_owned() } else { format!("{prompt} @image1") });
-                }
-                if ui.button(crate::i18n::t2("Clear", "지우기")).clicked() {
-                    fields.set("referencePath", String::new());
-                }
-            }).response,
-            Ok(None) => ui.label(crate::i18n::t2("Drop an image on this dialog or browse for one. Refer to it as @image1 in the instruction.", "이미지를 이 창에 끌어다 놓거나 찾아보기로 고르세요. 지시에 @image1로 가리킬 수 있어요.")),
-            Err(error) => ui.label(error),
-        }
-    }).not_remembered());
-    params.push(Param::custom("promptHint", Label::Empty, move |ui, _, _| {
-        ui.label(crate::i18n::t2(
-            "Write the edit in English (e.g. Add red-tinted sunglasses with a black frame over her eyes). Ask Muse in the right panel to translate.",
-            "수정은 영어로 적으면 정확해요 (예: Add red-tinted sunglasses with a black frame over her eyes). 오른쪽 Muse 패널에 번역을 맡겨도 돼요.",
-        ))
-    }).not_remembered());
-    params.push(Param::custom("queueNote", Label::Empty, move |ui, _, _| {
-        ui.label(crate::i18n::t2("OK queues the job. You can point at the next area and instruct again without waiting.", "확인하면 작업이 큐에 들어가요. 끝나길 기다리지 않고 다음 영역을 지목해 또 지시할 수 있어요."))
-    }).not_remembered());
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn reference_image(path: &str, gate: Option<crate::services::AutomationAuthorizeFn>) -> Result<photocraft_codecs::Image, String> {
-    use std::io::Read as _;
-    if let Some(gate) = gate {
-        gate("file.open", &json!({"path": path})).map_err(|error| error.to_string())?;
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).and_then(|file| file.take(24 * 1024 * 1024 + 1).read_to_end(&mut bytes))
-        .map_err(|error| format!("{}: {error}", crate::i18n::t2("Could not open the reference image", "레퍼런스 이미지를 열 수 없어요")))?;
-    if bytes.len() > 24 * 1024 * 1024 {
-        return Err(crate::i18n::t2("The reference image is larger than 24 MB.", "레퍼런스 이미지가 24MB를 넘어요.").into());
-    }
-    let options = photocraft_codecs::DecodeOptions {
-        limits: photocraft_codecs::Limits { max_width: 4096, max_height: 4096, max_pixels: 4096 * 4096, max_alloc: 4096 * 4096 * 8, ..Default::default() },
-        ..Default::default()
-    };
-    let image = photocraft_codecs::decode_with(&bytes, &options).map_err(|error| error.to_string())?;
-    let rgba = image.convert(photocraft_codecs::ChannelLayout::Rgba, photocraft_codecs::SampleType::U8);
-    let scale = (1024.0 / f64::from(rgba.width().max(rgba.height()))).min(1.0);
-    let width = (f64::from(rgba.width()) * scale).round().max(1.0) as u32;
-    let height = (f64::from(rgba.height()) * scale).round().max(1.0) as u32;
-    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-    for y in 0..height {
-        for x in 0..width {
-            let at = ((y * rgba.height() / height) * rgba.width() + x * rgba.width() / width) as usize * 4;
-            pixels.extend_from_slice(&rgba.data()[at..at + 4]);
-        }
-    }
-    photocraft_codecs::Image::from_u8(width, height, photocraft_codecs::ChannelLayout::Rgba, pixels).map_err(|error| error.to_string())
-}
-
-/// AI 지시 다이얼로그가 열려 있을 때 창에 떨어진 파일을 레퍼런스로 받는다 (Windows).
-#[cfg(target_os = "windows")]
-pub(crate) fn accept_reference_drop(app: &mut PhotocraftApp, path: &std::path::Path) -> bool {
-    let id = dialog_id("edit.aiFill");
-    if !app.framework.dialogs.open_dialogs().last().is_some_and(|dialog| dialog.key.as_deref() == Some("edit.aiFill")) {
-        return false;
-    }
-    if let Some(dialog) = app.framework.dialogs.get_mut_by_id::<HostedParamDialog>(id)
-        && let Some(path) = path.to_str()
-    {
-        dialog.set_field("referencePath", FieldValue::Text(path.to_owned()));
-    }
-    true
-}
-
 /// Scale Layer Effects' row, as in Photoshop (#14996): a whole-percent field whose arrow opens a linear slider over
 /// the range, where the schema's range row would draw an always-shown logarithmic slider for 1..1000.
 fn scale_effects_row(p: Param) -> Param {
@@ -820,14 +642,6 @@ pub(crate) fn fields(app: &PhotocraftApp, command: &str, params: &[Param]) -> Di
 /// Command-specific open defaults (ruler straighten, warp from layer, …), as JSON by parameter key.
 fn command_defaults(app: &PhotocraftApp, command: &str, params: &[Param]) -> Map<String, Value> {
     let mut map = Map::new();
-    if command == "edit.aiFill" {
-        // 경계 부드럽게는 항상 0으로 열고, 선택 영역이 없으면 전체 문서를 자동 체크한다.
-        map.insert("softness".into(), json!(0));
-        let has_selection = app.session.active().is_some_and(|st| {
-            st.doc.selection.as_ref().is_some_and(|mask| !mask.content_bounds().intersect(&st.doc.bounds()).is_empty())
-        });
-        map.insert("wholeDocument".into(), json!(!has_selection));
-    }
     if command == "image.rotation.arbitrary" {
         straighten_defaults(app, &mut map);
         // #14465: the reference dialog offers no interpolation choice, and the dialog has no row
@@ -1244,10 +1058,6 @@ pub fn open_previewing(app: &mut PhotocraftApp, command: &str) -> Result<DialogI
 fn open_as(app: &mut PhotocraftApp, command: &str, preview: bool) -> Result<DialogId, String> {
     let spec = photocraft_engine::commands::find(command).ok_or_else(|| format!("{command} has no dialog"))?;
     let mut params = params(app, command, spec.params);
-    #[cfg(not(target_arch = "wasm32"))]
-    if command == "edit.aiFill" {
-        ai_fill_rows(app, &mut params);
-    }
     let fields = fields(app, command, &params);
     let params = if command == "edit.definePattern" { super::define_pattern_dialog::rows(app, &fields, params)? } else { params };
     let params = if command == "edit.defineBrushPreset" { brush_name_row(&fields, params) } else { params };
@@ -1263,8 +1073,6 @@ fn open_as(app: &mut PhotocraftApp, command: &str, preview: bool) -> Result<Dial
     // Photoshop titles the Scale Effects… dialog with the longer name (#14996).
     let title = if command == SCALE_EFFECTS {
         Label::from(tl!("Scale Layer Effects"))
-    } else if command == "edit.aiFill" {
-        Label::from(crate::i18n::t2("AI instruction", "AI 지시"))
     } else if command == "edit.definePattern" {
         Label::from(tl!("Pattern Name"))
     } else {
@@ -1769,28 +1577,6 @@ pub(crate) fn run_command(app: &mut PhotocraftApp, ctx: &egui::Context, command:
     // PLAN: `token_of`, `abandoned`, `resume`, `run_step_dialog` and `authorize_panel_preview` are assumed re-exported at `crate::actions` (panels-w32).
     let token = crate::actions::token_of(app, dialog);
     let mut params = with_exr_parts_source(app, command, command_params(command, &result.fields));
-    #[cfg(not(target_arch = "wasm32"))]
-    if command == "edit.aiFill" {
-        if let Some(path) = result.fields.text("referencePath").map(str::trim).filter(|path| !path.is_empty()) {
-            let image = match reference_image(path, app.session.authorize.or(app.services.automation_authorize)) {
-                Ok(image) => image,
-                Err(error) => {
-                    abandon(app, token);
-                    return Err(error);
-                }
-            };
-            let png = photocraft_codecs::encode(&image, photocraft_codecs::Format::Png, &Default::default())
-                .map_err(|error| error.to_string())?;
-            use base64::Engine as _;
-            params["referencePng"] = json!(base64::engine::general_purpose::STANDARD.encode(png));
-        }
-        if let Some(object) = params.as_object_mut() {
-            object.remove("referencePath");
-            object.remove("recentPrompts");
-            object.remove("referencePreview");
-            object.remove("queueNote");
-        }
-    }
     let captured = crate::dialogs::params::captured(app, command);
     if let Err(error) = crate::actions::authorize_panel_preview(app, dialog, command, &params) {
         app.filter_preview = None;
@@ -1912,25 +1698,6 @@ pub(super) fn finish(
     let held_flatten = (cmd == CONVERT_PROFILE && result.fields.bool(CONVERT_FLATTEN_ENABLED) == Some(false))
         .then(|| app.session.prefs().dialogs.get(CONVERT_PROFILE).and_then(|memory| memory.get("flatten")).cloned());
     let outcome = crate::actions::run_step_dialog(app, result.id, &cmd, params.clone());
-    #[cfg(not(target_arch = "wasm32"))]
-    if outcome.is_ok() && cmd == "edit.aiFill" {
-        app.session.edit_prefs(|prefs| {
-            let remember = |history: &mut Vec<String>, value: &str, limit| {
-                let value = value.trim();
-                if !value.is_empty() {
-                    history.retain(|item| item != value);
-                    history.insert(0, value.to_owned());
-                    history.truncate(limit);
-                }
-            };
-            remember(&mut prefs.general.ai_fill_recent_prompts, params["prompt"].as_str().unwrap_or_default(), 5);
-            if params["referencePng"].is_string() {
-                remember(&mut prefs.general.ai_fill_recent_references, result.fields.text("referencePath").unwrap_or_default(), 4);
-            }
-        });
-        app.ui.status = crate::i18n::t2("AI job queued.", "AI 작업을 큐에 넣었어요.").into();
-        app.ui.status_error = false;
-    }
     if outcome.is_ok()
         && let Some(before) = held_flatten
     {

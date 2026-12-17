@@ -13,7 +13,8 @@ use super::{PhotocraftApp, brand};
 pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let title = title_text(app);
     let has_doc = app.session.active().is_some();
-    let ai_clicked = std::cell::Cell::new(false);
+    let mark_clicked = std::cell::Cell::new(false);
+    let import_clicked = std::cell::Cell::new(false);
     let out = TitleBar::new().show_titled(
         ui,
         Title::new(title),
@@ -25,10 +26,13 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
         },
         |ui, _| {
-            // AI 지시 진입점은 막대바 상태와 무관하게 항상 보인다. 누르면
-            // 숨겨진 막대바도 다시 켜고, 선택이 없으면 전체 문서 대상으로 연다.
-            if ui.add_enabled(has_doc, egui::Button::new(crate::i18n::t2("✨ AI instruction", "✨ AI 지시")).small()).clicked() {
-                ai_clicked.set(true);
+            // 편집기는 지목만 한다. 지시는 오른쪽 Muse 패널(채팅)로 넣고,
+            // 결과는 가져오기 버튼으로 레이어로 받는다. 입력창은 없다.
+            if ui.add_enabled(has_doc, egui::Button::new(crate::i18n::t2("✓ Mark for Muse", "✓ 지목 체크")).small()).clicked() {
+                mark_clicked.set(true);
+            }
+            if ui.add_enabled(has_doc, egui::Button::new(crate::i18n::t2("Import result", "결과 가져오기")).small()).clicked() {
+                import_clicked.set(true);
             }
             // 위쪽 아이콘: 미니패널 전환, 오른쪽 Muse 패널 토글.
             if ui.small_button(crate::i18n::t2("🗔 Mini", "🗔 미니패널")).clicked() {
@@ -40,12 +44,22 @@ pub fn title_bar(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
         },
     );
-    if ai_clicked.get() {
-        app.ui.panels.context_task_bar = true;
-        let has_selection =
-            app.session.active().is_some_and(|st| st.doc.selection.as_ref().is_some_and(|mask| !mask.content_bounds().intersect(&st.doc.bounds()).is_empty()));
-        if let Err(e) = crate::menus::invoke(app, ui.ctx(), "edit.aiFill", serde_json::json!({"wholeDocument": !has_selection})) {
-            crate::notices::error(app, e);
+    if mark_clicked.get() {
+        match crate::menus::invoke(app, ui.ctx(), "edit.markForAgent", serde_json::json!({})) {
+            Ok(_) => {
+                app.ui.status = crate::i18n::t2("Marked. Tell Muse what to do in the chat.", "지목했어요. 뮤즈에게 채팅으로 지시를 넣어 주세요.").into();
+                app.ui.status_error = false;
+            }
+            Err(e) => crate::notices::error(app, e),
+        }
+    }
+    if import_clicked.get() {
+        match crate::menus::invoke(app, ui.ctx(), "edit.importAgentResult", serde_json::json!({})) {
+            Ok(_) => {
+                app.ui.status = crate::i18n::t2("Muse result added as a layer.", "뮤즈 결과를 레이어로 가져왔어요.").into();
+                app.ui.status_error = false;
+            }
+            Err(e) => crate::notices::error(app, e),
         }
     }
     // The bar never closes the window: File › Exit asks about unsaved work first.

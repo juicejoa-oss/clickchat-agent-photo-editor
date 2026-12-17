@@ -160,15 +160,16 @@ impl PhotocraftApp {
         let ctx = ui.ctx().clone();
         #[cfg(target_os = "windows")]
         {
-            // AI 지시 다이얼로그가 열려 있으면 떨어진 파일을 레퍼런스로 받고,
-            // 아니면 기존 드롭 처리(탭 스트립 등)에 맡긴다.
             let files = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
-            if !files.is_empty() && !crate::filter_dialog::accept_reference_drop(self, files[0].path()) {
-                let files = files.into_iter().map(|file| {
-                    let mut dropped = craft::ui::runtime::drag::OsFile::default();
-                    dropped.path = Some(file.path().to_path_buf());
-                    dropped
-                }).collect();
+            if !files.is_empty() {
+                let files = files
+                    .into_iter()
+                    .map(|file| {
+                        let mut dropped = craft::ui::runtime::drag::OsFile::default();
+                        dropped.path = Some(file.path().to_path_buf());
+                        dropped
+                    })
+                    .collect();
                 self.open_dropped(&ctx, files, crate::file_open::DropTo::Window);
             }
         }

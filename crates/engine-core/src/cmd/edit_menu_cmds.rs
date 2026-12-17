@@ -379,19 +379,33 @@ pub fn specs() -> Vec<CommandSpec> {
             content_aware_fill
         ),
         #[cfg(not(target_arch = "wasm32"))]
-        spec!("edit.aiFill", "AI Instruction…", ["Edit"], None,
+        spec!(
+            "edit.aiFill",
+            "AI Instruction (agent only)",
+            [],
+            None,
             r#"{"mode":text,"tier":text,"model":text,"lora":text,"loraStrength":0..2=1,"quality":text,"prompt":text,"softness":0..24=0,"referencePng":text,"wholeDocument":bool=false}"#,
-            ai_fill::available, ai_fill::fill),
+            ai_fill::available,
+            ai_fill::fill
+        ),
         #[cfg(not(target_arch = "wasm32"))]
-        spec!("edit.aiExpand", "Generative Expand (Muse)", [], None,
+        spec!("edit.markForAgent", "Mark for Muse", ["Edit"], None, "{}", ai_fill::available, ai_fill::mark_for_agent),
+        #[cfg(not(target_arch = "wasm32"))]
+        spec!("edit.importAgentResult", "Import Muse Result", ["Edit"], None, "{}", ai_fill::available, ai_fill::import_agent_result),
+        #[cfg(not(target_arch = "wasm32"))]
+        spec!(
+            "edit.aiExpand",
+            "Generative Expand (Muse)",
+            [],
+            None,
             r#"{"x":int,"y":int,"width":int,"height":int,"deleteCroppedPixels":bool,"model":text,"lora":text,"quality":text,"prompt":text}"#,
-            ai_fill::expand_available, ai_fill::expand),
+            ai_fill::expand_available,
+            ai_fill::expand
+        ),
         #[cfg(not(target_arch = "wasm32"))]
-        spec!("edit.aiRemoveBackground", "Remove Background (Muse)", ["Edit"], None, "{}",
-            ai_fill::subject_available, ai_fill::remove_background),
+        spec!("edit.aiRemoveBackground", "Remove Background (Muse)", [], None, "{}", ai_fill::subject_available, ai_fill::remove_background),
         #[cfg(not(target_arch = "wasm32"))]
-        spec!("edit.aiSelectSubject", "Select Subject (Muse)", ["Select"], None, "{}",
-            ai_fill::subject_available, ai_fill::select_subject),
+        spec!("edit.aiSelectSubject", "Select Subject (Muse)", [], None, "{}", ai_fill::subject_available, ai_fill::select_subject),
         spec!("edit.deleteAndFillSelection", "Delete and Fill Selection", [], None, "{}", can_caf, delete_and_fill),
         spec!(
             "edit.contentAwareScale",

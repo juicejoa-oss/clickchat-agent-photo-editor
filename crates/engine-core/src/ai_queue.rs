@@ -579,3 +579,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+/// 에이전트 교환 폴더. 편집기는 지목만 여기 남기고(inbox), 에이전트가
+/// 지시를 받아 ComfyUI로 처리한 결과를 output에 넣으면 편집기가 가져간다.
+/// 편집기 안에 지시 입력창·AI 설정은 없다.
+pub fn exchange_dir() -> Option<PathBuf> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(dir) = std::env::var_os("PHOTOJANMANG_EXCHANGE_DIR").filter(|d| !d.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        // 사용자 PC 고정 위치 (D:\muse1\photojanmang\inbox|output)
+        let fixed = PathBuf::from(r"D:\muse1\photojanmang");
+        if fixed.is_dir() {
+            return Some(fixed);
+        }
+        queue_dir().and_then(|q| q.parent().map(|p| p.join("agent-exchange")))
+    }
+}
+
+/// 지목 체크 한 건 (inbox/<id>/job.json).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentMark {
+    pub id: String,
+    /// marked | working | done | imported | failed
+    pub state: String,
+    pub document_name: String,
+    pub document_path: Option<String>,
+    pub bounds: Option<[i32; 4]>,
+    pub whole_document: bool,
+    pub created_at_ms: u64,
+}
+
+pub fn list_marks() -> Vec<AgentMark> {
+    let Some(dir) = exchange_dir() else { return Vec::new() };
+    let mut marks = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir.join("inbox")) {
+        for entry in entries.flatten() {
+            if let Ok(text) = std::fs::read_to_string(entry.path().join("job.json"))
+                && let Ok(mark) = serde_json::from_str::<AgentMark>(&text)
+            {
+                marks.push(mark);
+            }
+        }
+    }
+    marks.sort_by_key(|m| m.created_at_ms);
+    marks
+}

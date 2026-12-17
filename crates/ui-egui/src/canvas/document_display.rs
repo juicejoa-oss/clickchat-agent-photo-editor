@@ -764,10 +764,8 @@ fn canvas_controls(
             drawn |= crate::tools::adjustment_brush::task_bar(app, ui, bar_area);
         }
         drawn |= crate::frame_tool::task_bar::show(ui, app, bar_area);
-        // The image bar is the fallback: a pass where another bar drew (one that ended in it, say) shows none.
-        if !drawn {
-            crate::tools::place_action_bar::draw(app, ui, bar_area);
-        }
+        // 아래 이미지 막대바는 없다. 지목은 위쪽 지목 체크 버튼으로만 한다.
+        let _ = drawn;
     }
     crate::vector_ui::shapes::show_preview(app, ui, rect, &space.view);
     let active = app.session.active_index() == Some(host.idx);
