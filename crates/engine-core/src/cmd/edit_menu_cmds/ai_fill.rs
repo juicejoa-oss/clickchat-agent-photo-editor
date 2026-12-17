@@ -507,7 +507,7 @@ fn network_error(error: impl std::fmt::Display) -> EngineError {
 // output/<id>/result.png를 넣으면 "결과 가져오기"가 지시 내용 이름의
 // 새 레이어로 합성한다 (바뀐 부분만 얹어 원본 해상도를 지킨다).
 
-fn render_context(doc: &Document, whole_document: bool) -> Result<(Vec<u8>, Vec<u8>, usize, usize)> {
+fn render_context(doc: &Document, whole_document: bool) -> Result<(Vec<u8>, Vec<u8>, usize, usize, usize, usize)> {
     let doc_rect = doc.bounds();
     let (dw, dh) = (doc_rect.width() as usize, doc_rect.height() as usize);
     if dw == 0 || dh == 0 {
@@ -574,7 +574,7 @@ fn render_context(doc: &Document, whole_document: bool) -> Result<(Vec<u8>, Vec<
         let (src, dst) = ((sh - 1) * width * 4, y * width * 4);
         rgba.copy_within(src..src + width * 4, dst);
     }
-    Ok((encode_rgba(width as u32, height as u32, &rgba)?, encode_rgba(width as u32, height as u32, &mask_rgba)?, width, height))
+    Ok((encode_rgba(width as u32, height as u32, &rgba)?, encode_rgba(width as u32, height as u32, &mask_rgba)?, width, height, sw, sh))
 }
 
 /// 결과 레이어 이름: 스크립트가 넣은 layerName, 없으면 지시 내용에서 만든다.
@@ -671,7 +671,7 @@ pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
     {
         return Err(bad(CMD, "Reference image must be a PNG"));
     }
-    let (input_png, mask_png, width, height) = render_context(doc, whole_document)?;
+    let (input_png, mask_png, width, height, content_width, content_height) = render_context(doc, whole_document)?;
     let id = format!("mark-{}-{}", now.as_millis(), std::process::id());
     let dir = exchange.join("inbox").join(&id);
     std::fs::create_dir_all(&dir).map_err(|e| bad(CMD, format!("Could not create mark folder: {e}")))?;
@@ -698,6 +698,8 @@ pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
         "panel_language": params["panelLanguage"].as_str().unwrap_or("ko"),
         "contextWidth": width,
         "contextHeight": height,
+        "contextContentWidth": content_width,
+        "contextContentHeight": content_height,
         "createdAtMs": now_ms,
     });
     // 회전·확장 아웃페인팅 지목: 모드·회전각·패딩을 그대로 넘긴다.
@@ -737,6 +739,22 @@ fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<[f32; 3]>)> {
     let stride = frame.color_type.samples();
     let pixels = raw.chunks_exact(stride).map(|p| [f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0]).collect();
     Ok((w, h, pixels))
+}
+
+fn meta_rect(meta: &Value, key: &str) -> Option<Rect> {
+    let a = meta[key].as_array()?;
+    Some(Rect { x0: a.first()?.as_i64()? as i32, y0: a.get(1)?.as_i64()? as i32, x1: a.get(2)?.as_i64()? as i32, y1: a.get(3)?.as_i64()? as i32 })
+}
+
+/// 선택 지목 결과인가. 옛 스크립트는 선택이 있어도 wholeDocument를
+/// true로 강제해 선택 밖 얼굴이 차이 알파 반투명으로 겹쳤다. bounds가
+/// 문서보다 작으면 플래그와 무관하게 선택 결과로 본다.
+fn is_selection_result(mode: &str, bounds: Option<Rect>, doc_rect: Rect) -> bool {
+    matches!(mode, "edit" | "speech" | "")
+        && bounds.is_some_and(|b| {
+            let inside = b.intersect(&doc_rect);
+            !inside.is_empty() && inside != doc_rect
+        })
 }
 
 /// 결과 가져오기: 에이전트가 output에 넣은 결과를 선택 안쪽만 새 레이어로
@@ -786,17 +804,20 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
     for (_, id, dir, meta) in candidates {
         let whole_document = meta["wholeDocument"].as_bool() == Some(true);
         let mode = meta["mode"].as_str().unwrap_or("");
-        let bounds = meta["bounds"].as_array().and_then(|a| {
-            Some(Rect { x0: a.first()?.as_i64()? as i32, y0: a.get(1)?.as_i64()? as i32, x1: a.get(2)?.as_i64()? as i32, y1: a.get(3)?.as_i64()? as i32 })
-        });
+        let bounds = meta_rect(&meta, "bounds");
+        let result_bounds = meta_rect(&meta, "resultBounds").or_else(|| meta_rect(&meta, "contextBounds"));
         let result_bytes = std::fs::read(dir.join("result.png")).map_err(|e| bad(CMD, e.to_string()))?;
         let (out_w, out_h, rgb) = decode_png(&result_bytes)?;
         let doc = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
         let doc_rect = doc.bounds();
+        let selection_result = is_selection_result(mode, bounds, doc_rect);
         // 아웃페인팅 결과는 넓어진 캔버스 전체가 결과라 bounds가 문서를
-        // 넘어설 수 있다. 그 외 전체 문서 결과는 문서 크기로 맞춘다.
+        // 넘어설 수 있다. 선택 결과는 선택 bounds 안쪽만 패치로 잡아
+        // 선택 밖 픽셀이 레이어에 아예 들어가지 않는다.
         let patch = if mode == "outpaint" {
             bounds.unwrap_or(doc_rect)
+        } else if selection_result {
+            bounds.unwrap_or(doc_rect).intersect(&doc_rect)
         } else if whole_document {
             doc_rect
         } else {
@@ -808,7 +829,9 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
         let source_job = meta["sourceJobId"].as_str().unwrap_or(&id).to_owned();
         // 알파: 전체 문서 편집은 바뀐 부분만(원본 해상도 유지), 선택 영역
         // 결과는 지목 당시 마스크 그대로, 생성·아웃페인팅은 전체를 쓴다.
-        let alpha = if whole_document || mode == "outpaint" {
+        // 선택 결과는 마스크 알파만 쓴다. 차이 알파(keep_changed_only)를
+        // 겹치면 선택 안쪽도 반투명해지고, 선택 밖은 패치가 없어 투명하다.
+        let alpha = if !selection_result && (whole_document || mode == "outpaint") {
             vec![1.0; patch.width() as usize * patch.height() as usize]
         } else if let Ok(mask_bytes) = std::fs::read(exchange.join("inbox").join(&source_job).join("mask.png"))
             && let Ok((mw, mh, mask)) = decode_png(&mask_bytes)
@@ -829,9 +852,11 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
             vec![1.0; patch.width() as usize * patch.height() as usize]
         };
         let planes: [Vec<f32>; 3] = [rgb.iter().map(|p| p[0]).collect(), rgb.iter().map(|p| p[1]).collect(), rgb.iter().map(|p| p[2]).collect()];
-        let src_rect = if mode == "outpaint" { patch } else { doc_rect };
+        // 결과 이미지는 맥락 크롭(contextBounds)에 대응한다. 옛 결과는
+        // 문서 전체에 대응하므로 resultBounds가 없으면 문서로 본다.
+        let src_rect = if mode == "outpaint" { patch } else { result_bounds.unwrap_or(doc_rect) };
         let mut pixels = composite_patch_in(&planes, out_w, out_w, out_h, src_rect, patch, &alpha);
-        if whole_document && mode != "outpaint" && meta["blankCanvas"].as_bool() != Some(true) {
+        if whole_document && !selection_result && mode != "outpaint" && meta["blankCanvas"].as_bool() != Some(true) {
             keep_changed_only(&mut pixels, &doc, patch);
         }
         let layer_name = result_layer_name(&meta);
@@ -843,6 +868,8 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
             surface.prune();
             let layer_id = doc.insert_above(None, layer);
             *active = Some(layer_id);
+            // 수정이 적용되면 선택 영역은 자동으로 해제한다.
+            doc.selection = None;
             // 오른쪽·아래로 넓어진 아웃페인팅은 캔버스도 그만큼 넓힌다.
             // 왼쪽·위 확장은 레이어가 음수 좌표에 남는다 (기존 레이어를
             // 전부 미는 것은 캔버스 크기 명령의 몫이라 여기서 하지 않는다).
@@ -931,6 +958,17 @@ mod tests {
         assert_eq!(diff_alpha(1.0), 1.0);
         let mid = diff_alpha(33.0 / 255.0);
         assert!(mid > 0.2 && mid < 0.8);
+    }
+
+    #[test]
+    fn selection_bounds_win_over_a_forced_whole_document_flag() {
+        let doc_rect = Rect { x0: 0, y0: 0, x1: 2048, y1: 2048 };
+        let coat = Rect { x0: 281, y0: 611, x1: 1713, y1: 2048 };
+        assert!(is_selection_result("edit", Some(coat), doc_rect));
+        assert!(is_selection_result("speech", Some(coat), doc_rect));
+        assert!(!is_selection_result("edit", Some(doc_rect), doc_rect));
+        assert!(!is_selection_result("outpaint", Some(coat), doc_rect));
+        assert!(!is_selection_result("edit", None, doc_rect));
     }
 
     #[test]

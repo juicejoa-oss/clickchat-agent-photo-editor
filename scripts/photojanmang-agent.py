@@ -82,6 +82,11 @@ MODELS = {
     # Rotate+Outpaint 워크플로(AusBoss)의 Outpaint LoRA. PC D:\models 아래
     # ideogram 폴더에 둔 것으로 가정한다. 다르면 --outpaint-lora로 넘긴다.
     "ideogram_outpaint_lora": r"ideogram\ideogram-4.6-dev-outpaint.safetensors",
+    "minimax_model": "minimax_h3_image_pruned_int8_convrot.safetensors",
+    "minimax_clip": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+    "minimax_vae": "ostris_h3_image_vae_fp16.safetensors",
+    "seedvr_model": r"seedvr\seedvr2_3b_int8_convrot.safetensors",
+    "seedvr_vae": r"seedvr\seedvr2_ema_vae_fp16.safetensors",
 }
 OUTPAINT_PROMPT = ("Outpaint the image: replace the solid gray areas with a "
                    "seamless continuation of the scene, keeping the existing "
@@ -409,8 +414,52 @@ def _attach_references(graph, references, targets):
             graph[target]["inputs"][f"images.image{slot + 2}"] = ref
 
 
+def attach_seedvr(graph, source_id="16", save_id="17"):
+    """AusBoss 워크플로의 SeedVR2 2x 타일 업스케일을 결과 뒤에 붙인다.
+
+    VRAM을 비우고, 2배로 키운 뒤 4MP 타일로 SeedVR2 3B 1스텝을 돌리고,
+    색을 원본에 맞춘 뒤 타일을 합친다. 인물·구도는 그대로 두고
+    선명도만 올리는 단계다.
+    """
+    graph.update({
+        "40": node("AUSBOSS_NODES_FreeMemory", value=[source_id, 0]),
+        "41": node("AUSBOSS_NODES_ImageResize", image=["40", 0],
+                   target_mode="scale_factor", width=0, height=0,
+                   edge_length=1024, megapixels=1.0, scale_factor=2.0,
+                   keep_proportion="fit", fill_color="#000000",
+                   divisible_by=16, interpolation="lanczos"),
+        "42": node("AUSBOSS_NODES_TiledUpscale", image=["41", 0],
+                   megapixels=0.0, tile_megapixels=4.0, overlap=128,
+                   multiple=32, max_growth=8.0),
+        "43": node("SeedVR2Preprocess", resized_images=["42", 0]),
+        "44": node("UNETLoader", unet_name=MODELS["seedvr_model"],
+                   weight_dtype="default"),
+        "45": node("VAELoader", vae_name=MODELS["seedvr_vae"]),
+        "46": node("VAEEncodeTiled", pixels=["43", 0], vae=["45", 0],
+                   tile_size=512, overlap=128, temporal_size=4096,
+                   temporal_overlap=8),
+        "47": node("SeedVR2Conditioning", model=["44", 0],
+                   vae_conditioning=["46", 0]),
+        "48": node("KSampler", model=["44", 0], seed=20261017, steps=1,
+                   cfg=1.0, sampler_name="euler", scheduler="simple",
+                   positive=["47", 0], negative=["47", 1],
+                   latent_image=["46", 0], denoise=1.0),
+        "49": node("VAEDecodeTiled", samples=["48", 0], vae=["45", 0],
+                   tile_size=512, overlap=128, temporal_size=4096,
+                   temporal_overlap=8),
+        "50": node("SeedVR2PostProcessing", images=["49", 0],
+                   original_resized_images=["42", 0],
+                   color_correction_method="lab"),
+        "51": node("AUSBOSS_NODES_TiledUpscaleStitch", tiles=["50", 0],
+                   stitcher=["42", 1], keep_colors=1.0),
+    })
+    graph[save_id]["inputs"]["images"] = ["51", 0]
+    return graph
+
+
 def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
-                   reference_name=None, reference_mp=1.0, references=()):
+                   reference_name=None, reference_mp=1.0, references=(),
+                   seedvr=False, auto_prompt=True):
     # AusBoss Edit Only 워크플로의 핵심 편집 서브그래프만 추출한 API 그래프.
     # 설명 타일·Compare·SeedVR2 업스케일·bf16 스위치는 뺐다.
     # 프롬프트는 에이전트가 영어로 다듬고 Magic Prompt가 JSON 캡션으로 바꾸며,
@@ -460,7 +509,69 @@ def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
         "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang"),
     }
     refs = list(references) or ([(reference_name, reference_mp)] if reference_name else [])
-    _attach_references(graph, refs, ("20", "7"))
+    if auto_prompt:
+        _attach_references(graph, refs, ("20", "7"))
+    else:
+        # Auto prompt off (verbatim): Magic Prompt/LoRA 노드를 빼고
+        # 에이전트가 쓴 영어 지시를 CLIPTextEncode에 그대로 넣는다.
+        for nid in ("18", "19", "20"):
+            graph.pop(nid, None)
+        graph["6"]["inputs"]["text"] = prompt
+        _attach_references(graph, refs, ("7",))
+    if seedvr:
+        attach_seedvr(graph)
+    return graph
+
+
+def minimax_graph(prompt, image_name, seed, megapixels=4.0,
+                  reference_name=None, reference_mp=1.0, references=()):
+    # AusBoss MiniMax-H3-Image Generate+Edit의 편집 경로만 추출.
+    # Edit Lock(auto) + EditLockRestore, Ostris VAE, 텍스트 인코더 int8,
+    # Auto prompt 없음(에이전트 verbatim), SeedVR 없음, grain cleanup Medium.
+    graph = {
+        "1": node("UNETLoader", unet_name=MODELS["minimax_model"], weight_dtype="default"),
+        "2": node("CLIPLoader", clip_name=MODELS["minimax_clip"], type="minimax"),
+        "3": node("VAELoader", vae_name=MODELS["minimax_vae"]),
+        "4": node("LoadImage", image=image_name),
+        "21": node("ResizeImageMaskNode", input=["4", 0],
+                   resize_type="scale total pixels",
+                   **{"resize_type.megapixels": megapixels},
+                   scale_method="lanczos"),
+        "5": node("ResizeImageMaskNode", input=["21", 0],
+                  resize_type="stretch to multiple", **{"resize_type.multiple": 32},
+                  scale_method="lanczos"),
+        "8": node("GetImageSize", image=["5", 0]),
+        "6": node("MiniMaxH3ImageConditioning", clip=["2", 0], vae=["3", 0],
+                  prompt=prompt, width=["8", 0], height=["8", 1],
+                  **{"images.image_1": ["5", 0]}),
+        "7": node("AUSBOSS_NODES_EditLock", model=["1", 0], vae=["3", 0],
+                  image=["5", 0], lock="auto", tolerance=1.0),
+        "12": node("BasicGuider", model=["7", 0], conditioning=["6", 0]),
+        "13": node("RandomNoise", noise_seed=seed),
+        "11": node("KSamplerSelect", sampler_name="euler"),
+        "10": node("ManualSigmas",
+                   sigmas="1.0, 0.967524, 0.887549, 0.75, 0.532774, 0.232009, 0.0"),
+        "30": node("SplitSigmas", sigmas=["10", 0], step=2),
+        "31": node("SplitSigmas", sigmas=["30", 1], step=3),
+        "32": node("SamplerCustomAdvanced", noise=["13", 0], guider=["12", 0],
+                   sampler=["11", 0], sigmas=["30", 0], latent_image=["6", 1]),
+        "33": node("SamplerLCM", s_noise=0.95, s_noise_end=0.95, noise_clip_std=0),
+        "34": node("SamplerCustom", model=["7", 0], add_noise=False,
+                   noise_seed=seed, cfg=1.0, positive=["6", 0],
+                   negative=["6", 0], sampler=["33", 0], sigmas=["31", 0],
+                   latent_image=["32", 0]),
+        "35": node("DisableNoise"),
+        "36": node("SamplerCustomAdvanced", noise=["35", 0], guider=["12", 0],
+                   sampler=["11", 0], sigmas=["31", 1], latent_image=["34", 0]),
+        "15": node("VAEDecode", samples=["36", 0], vae=["3", 0]),
+        "16": node("AUSBOSS_NODES_EditLockRestore", image=["15", 0],
+                   edit_lock=["7", 1], feather=16, remove_tint=True),
+        "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang-minimax"),
+    }
+    refs = list(references) or ([(reference_name, reference_mp)] if reference_name else [])
+    for slot, (name, mp) in enumerate(refs[:4]):
+        ref = _reference_nodes(graph, name, mp, slot)
+        graph["6"]["inputs"][f"images.image_{slot + 2}"] = ref
     return graph
 
 
@@ -523,20 +634,26 @@ def krea_graph(prompt, width, height, seed):
 
 STAGE_LABELS = {"20": "writing prompt (Magic Prompt)", "14": "generating",
                 "7": "generating", "15": "decoding", "16": "restoring original pixels",
+                "41": "SeedVR upscale 2x", "42": "SeedVR upscale 2x",
+                "48": "SeedVR upscale 2x", "49": "SeedVR upscale 2x",
+                "51": "SeedVR upscale 2x", "32": "generating (MiniMax)",
+                "34": "generating (MiniMax)", "36": "generating (MiniMax)",
                 "17": "saving"}
 
 
-def edit_prompt(prompt, meta, has_reference=False):
-    """전체 사진은 그대로 보내되, 지목 영역을 모델에게도 알려준다.
+def edit_prompt(prompt, meta, has_reference=False, context_bounds=None):
+    """맥락 크롭을 보내되, 지목 영역을 모델에게도 알려준다.
 
     마스크를 편집기 합성 단계에서만 쓰면 모델은 지목 크기를 모른 채
     개체를 크게 그려 경계에서 잘린다. Ideogram 캡션의 bbox 규약
     ([y_min, x_min, y_max, x_max], 0-1000)으로 위치·크기를 같이 준다.
+    bbox는 문서가 아니라 실제로 보낸 맥락 크롭 기준이다.
     """
     text = prompt.strip()
     bounds = meta.get("bounds")
-    doc = meta.get("documentBounds")
-    if not meta.get("wholeDocument") and bounds and doc and len(bounds) == 4 and len(doc) == 4:
+    doc = context_bounds or meta.get("documentBounds")
+    if bounds and doc and len(bounds) == 4 and len(doc) == 4 \
+            and list(bounds) != list(doc):
         dw = max(1, doc[2] - doc[0])
         dh = max(1, doc[3] - doc[1])
         bbox = [
@@ -562,7 +679,7 @@ def edit_prompt(prompt, meta, has_reference=False):
     return text
 
 
-def speech_prompt(prompt, meta):
+def speech_prompt(prompt, meta, context_bounds=None):
     """말풍선: 선택 영역이 자리·크기, 지시문이 대사(정확한 글자)다.
     Ideogram의 글자·디자인 강점을 쓴다. 대사는 번역하지 않고 그대로."""
     text = prompt.strip()
@@ -573,7 +690,7 @@ def speech_prompt(prompt, meta):
         f"exactly as written, large and legible: \u201c{text}\u201d. "
         "White bubble fill, thin dark outline, dark text. "
         "Do not add any other text, letters, or watermark anywhere.",
-        meta, has_reference=False)
+        meta, has_reference=False, context_bounds=context_bounds)
     return base
 
 
@@ -691,6 +808,50 @@ def _resize_rgb(w, h, rgb, nw, nh):
                 bot = rgb[(y1 * w + x0) * 3 + c] * (1 - fx) + rgb[(y1 * w + x1) * 3 + c] * fx
                 out[(y * nw + x) * 3 + c] = round(top * (1 - fy) + bot * fy)
     return out
+
+
+def context_crop(input_png, meta, margin_ratio=0.35):
+    """선택 영역보다 넓게 맥락을 잘라 보낼 이미지와 그 문서 좌표를 만든다.
+
+    전체 사진을 보내면 모델이 선택 밖(얼굴 등)까지 다시 그리고, 합성에서
+    차이 알파가 반투명으로 남아 원본 위에 겹쳐 무너져 보인다. R10처럼
+    선택 주변 맥락까지만 잘라 보내고, 결과는 편집기가 선택 안쪽만
+    레이어로 얹는다. 선택이 문서 전체와 같으면 자를 것이 없어 None.
+    """
+    bounds, doc = meta.get("bounds"), meta.get("documentBounds")
+    if meta.get("wholeDocument") or not bounds or not doc \
+            or len(bounds) != 4 or len(doc) != 4:
+        return None
+    bx0, by0, bx1, by1 = (int(v) for v in bounds)
+    dx0, dy0, dx1, dy1 = (int(v) for v in doc)
+    bx0, by0 = max(bx0, dx0), max(by0, dy0)
+    bx1, by1 = min(bx1, dx1), min(by1, dy1)
+    if bx1 <= bx0 or by1 <= by0 or (bx0, by0, bx1, by1) == (dx0, dy0, dx1, dy1):
+        return None
+    mx = max(32, round((bx1 - bx0) * margin_ratio))
+    my = max(32, round((by1 - by0) * margin_ratio))
+    cx0, cy0 = max(dx0, bx0 - mx), max(dy0, by0 - my)
+    cx1, cy1 = min(dx1, bx1 + mx), min(dy1, by1 + my)
+    size = png_size(input_png)
+    if not size:
+        return None
+    # input.png는 32 배수 패딩이 붙을 수 있다. 패딩 전 내용 크기가
+    # job에 있으면 그걸로 문서 좌표를 매핑한다.
+    content_w = int(meta.get("contextContentWidth") or size[0])
+    content_h = int(meta.get("contextContentHeight") or size[1])
+    sx, sy = content_w / max(1, dx1 - dx0), content_h / max(1, dy1 - dy0)
+    px0 = max(0, min(size[0] - 1, round((cx0 - dx0) * sx)))
+    py0 = max(0, min(size[1] - 1, round((cy0 - dy0) * sy)))
+    px1 = max(px0 + 1, min(size[0], round((cx1 - dx0) * sx)))
+    py1 = max(py0 + 1, min(size[1], round((cy1 - dy0) * sy)))
+    w, h, channels, pixels = decode_png(input_png)
+    rgb = _to_rgb(w, h, channels, pixels)
+    crop = bytearray((px1 - px0) * (py1 - py0) * 3)
+    for y in range(py1 - py0):
+        src = ((py0 + y) * w + px0) * 3
+        crop[y * (px1 - px0) * 3:(y + 1) * (px1 - px0) * 3] = \
+            rgb[src:src + (px1 - px0) * 3]
+    return encode_png(px1 - px0, py1 - py0, 3, crop), [cx0, cy0, cx1, cy1]
 
 
 def prepare_canvas(input_png, rotate_deg, pad, megapixels):
@@ -1058,6 +1219,7 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                                              meta.get("contextHeight", 0))
         input_mp = input_size[0] * input_size[1] / 1_000_000
         canvas_geometry = None
+        context_bounds = None
         bounds = meta.get("bounds")
         if mode == "generate" or (mode == "edit" and meta.get("blankCanvas")):
             mode = "generate"
@@ -1111,17 +1273,38 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
             mode = "speech" if mode == "speech" else "edit"
             if not input_png:
                 raise JobError(f"job {job_id} has no input.png to edit")
-            prompt = speech_prompt(instruction, meta) if mode == "speech" else edit_prompt(instruction, meta, bool(reference_name))
-            # 확정 설정: 전체 사진 2MP + Auto prompt + Snapback.
+            # 선택보다 넓은 맥락 크롭만 보낸다. 결과 좌표(contextBounds)를
+            # 같이 남겨 편집기가 선택 안쪽만 레이어로 얹게 한다.
+            cropped = context_crop(input_png, meta)
+            send_png, context_bounds = cropped if cropped else (input_png, None)
+            prompt = speech_prompt(instruction, meta, context_bounds) if mode == "speech" \
+                else edit_prompt(instruction, meta, bool(reference_name), context_bounds)
+            # 확정 설정: 맥락 크롭 2MP + Auto prompt + Snapback.
             # --megapixels를 명시할 때만 바꾼다.
-            megapixels = args.megapixels if args.megapixels else 2.0
+            backend = getattr(args, "backend", "ideogram") or "ideogram"
+            megapixels = args.megapixels if args.megapixels else (4.0 if backend == "minimax" else 2.0)
             status.update(percent=4, stage="uploading photo")
-            image_name = upload(input_png, f"{output_id}-input.png")
-            graph = ideogram_graph(prompt, image_name, seed,
-                                   megapixels=megapixels,
-                                   reference_name=reference_name,
-                                   reference_mp=reference_mp,
-                                   references=references)
+            image_name = upload(send_png, f"{output_id}-input.png")
+            if backend == "minimax":
+                try:
+                    post_json("/free", {"unload_models": True, "free_memory": True})
+                except Exception:
+                    pass
+                graph = minimax_graph(prompt, image_name, seed,
+                                      megapixels=megapixels,
+                                      reference_name=reference_name,
+                                      reference_mp=reference_mp,
+                                      references=references)
+            else:
+                graph = ideogram_graph(prompt, image_name, seed,
+                                       megapixels=megapixels,
+                                       reference_name=reference_name,
+                                       reference_mp=reference_mp,
+                                       references=references,
+                                       seedvr=bool(getattr(args, "seedvr", False)
+                                                   or meta.get("seedvr")),
+                                       auto_prompt=not bool(getattr(args, "no_auto_prompt", False)
+                                                            or meta.get("noAutoPrompt")))
 
         meta["prompt"] = prompt
         write_json_atomic(job_dir / "job.json", meta)
@@ -1133,16 +1316,24 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                   "documentName": meta.get("documentName", ""),
                   "bounds": bounds,
                   "documentBounds": meta.get("documentBounds"),
-                  # Ideogram 편집은 Snapback 결과 전체가 결과다. 마스크로
-                  # 잘라 얹지 않고, 편집기가 바뀐 부분만 합성한다.
-                  "wholeDocument": True if mode in ("edit", "outpaint", "speech")
+                  # 지목 당시 값을 그대로 넘긴다. 선택이 있으면 편집기가
+                  # 마스크 안쪽만 얹고 선택 밖은 투명하게 막는다.
+                  "wholeDocument": True if mode == "outpaint"
                   else bool(meta.get("wholeDocument")),
+                  "contextBounds": context_bounds,
+                  "resultBounds": context_bounds or meta.get("documentBounds"),
                   "blankCanvas": mode == "generate",
                   "mode": mode, "canvas": canvas_geometry,
                   "instruction": instruction, "prompt": prompt,
                   "layerName": name, "seed": seed, "attempt": attempt,
                   "referenceFile": reference_path.name if reference_path else None,
                   "megapixels": megapixels,
+                  "seedvr": bool(getattr(args, "seedvr", False)
+                                 or meta.get("seedvr")),
+                  "backend": getattr(args, "backend", "ideogram") or "ideogram",
+                  "autoPrompt": False if (getattr(args, "backend", "") == "minimax")
+                  else not bool(getattr(args, "no_auto_prompt", False)
+                                or meta.get("noAutoPrompt")),
                   "agent_name": meta.get("agent_name", "뮤망이"),
                   "panel_language": meta.get("panel_language", "ko"),
                   "elapsedSeconds": round(elapsed, 1),
@@ -1241,6 +1432,12 @@ def main():
         ap.add_argument(f"--pad-{side}", type=int, default=None)
     ap.add_argument("--megapixels", type=float, default=0,
                     help="processing size; 0 = default (edit 2MP, outpaint 1.4MP)")
+    ap.add_argument("--no-auto-prompt", action="store_true",
+                    help="verbatim prompt: skip Magic Prompt (Auto prompt off)")
+    ap.add_argument("--backend", choices=["ideogram", "minimax"], default="ideogram",
+                help="edit backend; minimax = MiniMax-H3-Image + Edit Lock + Ostris VAE")
+    ap.add_argument("--seedvr", action="store_true",
+                    help="SeedVR2 2x tiled upscale after the Ideogram edit")
     ap.add_argument("--outpaint-lora", default="",
                     help="Outpaint LoRA filename as ComfyUI lists it")
     ap.add_argument("--timeout", type=int, default=900)
