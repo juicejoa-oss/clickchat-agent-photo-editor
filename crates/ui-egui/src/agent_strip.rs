@@ -31,6 +31,13 @@ struct StripState {
     reference_rects: [Option<egui::Rect>; 4],
     /// 말풍선 모드: 켜고 지목하면 선택 영역이 말풍선 자리·크기가 된다.
     speech_armed: bool,
+    last_job_id: Option<String>,
+    comfy_open: bool,
+    comfy_model: String,
+    comfy_dmd: bool,
+    comfy_skin: bool,
+    comfy_sampler: String,
+    comfy_steps: u32,
     /// 등록된 호버 툴팁 (버튼 rect, 문구). 매 프레임 다시 등록된다.
     tips: Vec<(egui::Rect, String)>,
 }
@@ -92,6 +99,10 @@ pub fn take_reference_drop(ctx: &egui::Context, pos: Option<egui::Pos2>, paths: 
     let Ok(bytes) = std::fs::read(path) else { return false };
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reference.png".into());
     st.references[slot] = Some((name, bytes));
+    if let Some(job_id) = st.last_job_id.clone() {
+        let refs = st.references.clone();
+        let _ = crate::agent_status::attach_references(&job_id, &refs);
+    }
     true
 }
 
@@ -157,8 +168,10 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     }
                 }
             }
-            if speech && let Ok(mut st) = shared.lock() {
-                st.speech_armed = false;
+            if let Some(job_id) = out.get("jobId").and_then(serde_json::Value::as_str)
+                && let Ok(mut st) = shared.lock()
+            {
+                st.last_job_id = Some(job_id.to_owned());
             }
             if let Ok(mut st) = shared.lock() {
                 st.marked_doc = doc;
@@ -239,7 +252,7 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
         shared.lock().map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed)).unwrap_or_default();
 
     // 아이콘 + 버튼 묶음을 스트립 세로 가운데에 둔다.
-    let group_height = 56.0 + 44.0 + 6.0 + 40.0 + 6.0 + 40.0 + 6.0 + 40.0;
+    let group_height = 56.0 + 44.0 + 6.0 + 40.0 + 6.0 + 40.0 + 6.0 + 40.0 + 6.0 + 40.0;
     ui.add_space(((strip.height() - group_height) / 2.0).max(8.0));
     let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(STRIP_WIDTH - 12.0, 48.0), egui::Sense::hover());
     draw_icon(ui, icon_rect.center());
@@ -278,6 +291,11 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
         && let Ok(mut st) = shared.lock()
     {
         st.speech_armed = !st.speech_armed;
+        if st.speech_armed
+            && let Some(job_id) = st.last_job_id.clone()
+        {
+            let _ = crate::agent_status::attach_speech(&job_id);
+        }
         app.ui.status = if st.speech_armed {
             "Speech bubble on. Select the bubble area, press Mark, then give the line in the chat.".into()
         } else {
@@ -305,6 +323,20 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
         open_next_file(app);
     }
 
+    ui.add_space(6.0);
+    let comfy_resp = ui.add(white_button("Comfy\nsettings", 40.0));
+    register_tip(&ctx, comfy_resp.rect, "ComfyUI settings: model, LoRA and sampler.");
+    if comfy_resp.clicked()
+        && let Ok(mut st) = shared.lock()
+    {
+        st.comfy_open = !st.comfy_open;
+        if st.comfy_model.is_empty() { st.comfy_model = "ideogram".into(); }
+        if st.comfy_sampler.is_empty() { st.comfy_sampler = "euler".into(); }
+        if st.comfy_steps == 0 { st.comfy_steps = 12; }
+    }
+    if shared.lock().map(|st| st.comfy_open).unwrap_or(false) {
+        show_comfy_panel(&ctx, strip);
+    }
     if reference_open {
         show_reference_panel(app, &ctx, strip);
     } else if let Ok(mut st) = shared.lock() {
@@ -312,13 +344,46 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
     }
 }
 
+fn show_comfy_panel(ctx: &egui::Context, strip: egui::Rect) {
+    let shared = state(ctx);
+    let width = 280.0;
+    let pos = egui::pos2((strip.left() - width - 8.0).max(4.0), strip.center().y - 160.0);
+    egui::Area::new(egui::Id::unique("photojanmang-comfy-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_width(width - 16.0);
+            ui.label(egui::RichText::new("ComfyUI settings").strong());
+            if let Ok(mut st) = shared.lock() {
+                ui.label("Model");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut st.comfy_model, "ideogram".to_owned(), "Ideogram 4.6");
+                    ui.selectable_value(&mut st.comfy_model, "minimax".to_owned(), "MiniMax");
+                });
+                ui.checkbox(&mut st.comfy_dmd, "DMD LoRA (2 steps, faster)");
+                ui.checkbox(&mut st.comfy_skin, "Skin texture LoRA");
+                ui.label("Sampler");
+                ui.horizontal(|ui| {
+                    for name in ["euler", "dpmpp_2m", "uni_pc"] {
+                        ui.selectable_value(&mut st.comfy_sampler, name.to_owned(), name);
+                    }
+                });
+                ui.add(egui::Slider::new(&mut st.comfy_steps, 2..=30).text("Steps"));
+                if ui.button("Save").clicked() {
+                    let value = serde_json::json!({"backend": st.comfy_model, "dmdLora": st.comfy_dmd, "skinLora": st.comfy_skin, "sampler": st.comfy_sampler, "steps": st.comfy_steps});
+                    let _ = crate::agent_status::save_comfy_settings(&value);
+                    st.comfy_open = false;
+                }
+            }
+        });
+    });
+}
+
 /// 참조 패널: 스트립 왼쪽으로 열리는 image1..image4 네 칸.
 /// 칸을 누르면 파일 선택, 끌어다 놓아도 된다. ✕로 비운다.
 fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, strip: egui::Rect) {
     let shared = state(ctx);
     let names: Vec<Option<String>> = shared.lock().map(|st| st.references.iter().map(|r| r.as_ref().map(|(n, _)| n.clone())).collect()).unwrap_or_default();
-    let width = 176.0;
-    let pos = egui::pos2((strip.left() - width - 8.0).max(4.0), strip.center().y - 190.0);
+    let width = 320.0;
+    let pos = egui::pos2((strip.left() - width - 8.0).max(4.0), strip.center().y - 320.0);
     let mut load_slot: Option<usize> = None;
     let mut clear_slot: Option<usize> = None;
     egui::Area::new(egui::Id::unique("photojanmang-ref-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -328,13 +393,13 @@ fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, strip: egu
             ui.label(egui::RichText::new("Load or drop into a slot.").weak().small());
             for slot in 0..4 {
                 ui.add_space(4.0);
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(width - 16.0, 64.0), egui::Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(width - 16.0, 120.0), egui::Sense::click());
                 let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty()) && ctx.pointer_latest_pos().is_some_and(|p| rect.contains(p));
                 let stroke =
                     if hovering { egui::Stroke::new(2.0, egui::Color32::from_rgb(0x1E, 0x6F, 0xD9)) } else { ui.visuals().widgets.noninteractive.bg_stroke };
                 ui.painter().rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
                 let text = match names.get(slot).and_then(|n| n.as_deref()) {
-                    Some(name) => format!("image{}\n{}", slot + 1, name),
+                    Some(name) => format!("image{}\n{}", slot + 1, std::path::Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_owned())),
                     None => format!("image{}\nDrop image here\nor click to load", slot + 1),
                 };
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(11.0), ui.visuals().text_color());
@@ -354,6 +419,10 @@ fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, strip: egu
                 {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reference.png".into());
                     st.references[slot] = Some((name, bytes));
+                    if let Some(job_id) = st.last_job_id.clone() {
+                        let refs = st.references.clone();
+                        let _ = crate::agent_status::attach_references(&job_id, &refs);
+                    }
                 }
                 if names.get(slot).is_some_and(|n| n.is_some()) && ui.small_button(format!("Clear image{}", slot + 1)).clicked() {
                     clear_slot = Some(slot);
@@ -371,6 +440,10 @@ fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, strip: egu
         let _ = app.pick_file_bytes_filtered(&["png", "jpg", "jpeg", "webp", "bmp", "gif"], move |_app, name, bytes| {
             if let Ok(mut st) = shared.lock() {
                 st.references[slot] = Some((name, bytes));
+                if let Some(job_id) = st.last_job_id.clone() {
+                    let refs = st.references.clone();
+                    let _ = crate::agent_status::attach_references(&job_id, &refs);
+                }
             }
             Ok(serde_json::Value::Null)
         });

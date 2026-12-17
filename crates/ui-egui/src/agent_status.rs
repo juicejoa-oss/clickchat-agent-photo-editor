@@ -351,6 +351,12 @@ pub fn attach_references(job_id: &str, slots: &[Option<(String, Vec<u8>)>]) -> R
     Ok(count)
 }
 
+pub fn save_comfy_settings(value: &Value) -> Result<(), String> {
+    let dir = photocraft_engine::ai_queue::exchange_dir().ok_or("Agent exchange folder is unavailable")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    write_json(&dir.join("comfy-settings.json"), value)
+}
+
 /// 말풍선 지목: 선택 영역이 말풍선의 자리·크기다. 대사는 채팅으로 받는다.
 pub fn attach_speech(job_id: &str) -> Result<(), String> {
     let dir = job_dir(job_id).ok_or("Agent exchange folder is unavailable")?;

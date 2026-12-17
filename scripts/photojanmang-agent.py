@@ -459,7 +459,7 @@ def attach_seedvr(graph, source_id="16", save_id="17"):
 
 def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
                    reference_name=None, reference_mp=1.0, references=(),
-                   seedvr=False, auto_prompt=True):
+                   seedvr=False, auto_prompt=True, steps=12, sampler="euler", dmd=False, skin=False):
     # AusBoss Edit Only 워크플로의 핵심 편집 서브그래프만 추출한 API 그래프.
     # 설명 타일·Compare·SeedVR2 업스케일·bf16 스위치는 뺐다.
     # 프롬프트는 에이전트가 영어로 다듬고 Magic Prompt가 JSON 캡션으로 바꾸며,
@@ -495,10 +495,10 @@ def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
                   **{"images.image1": ["5", 0]}),
         "8": node("GetImageSize", image=["5", 0]),
         "9": node("EmptyFlux2LatentImage", width=["8", 0], height=["8", 1], batch_size=1),
-        "10": node("Ideogram4Scheduler", steps=12, width=["8", 0], height=["8", 1],
+        "10": node("Ideogram4Scheduler", steps=2 if dmd else steps, width=["8", 0], height=["8", 1],
                    mu=1.25, std=2.25, alpha=0.25),
-        "11": node("KSamplerSelect", sampler_name="euler"),
-        "12": node("BasicGuider", model=["1", 0], conditioning=["7", 0]),
+        "11": node("KSamplerSelect", sampler_name=sampler),
+        "12": node("BasicGuider", model=["40", 0] if (dmd or skin) else ["1", 0], conditioning=["7", 0]),
         "13": node("RandomNoise", noise_seed=seed),
         "14": node("SamplerCustomAdvanced", noise=["13", 0], guider=["12", 0],
                    sampler=["11", 0], sigmas=["10", 0], latent_image=["9", 0]),
@@ -508,6 +508,15 @@ def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
                    change_threshold=15, blur=8, feather=60, shade_match=True),
         "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang"),
     }
+    if dmd or skin:
+        graph["40"] = node("LoraLoader", model=["1", 0], clip=["2", 0],
+                           lora_name=r"ideogram\ideogram-4.6-dev-dmd2-2steps.safetensors" if dmd else r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
+                           strength_model=1.0 if dmd else 0.65, strength_clip=0.0)
+        if dmd and skin:
+            graph["41"] = node("LoraLoader", model=["40", 0], clip=["2", 0],
+                               lora_name=r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
+                               strength_model=0.65, strength_clip=0.0)
+            graph["12"]["inputs"]["model"] = ["41", 0]
     refs = list(references) or ([(reference_name, reference_mp)] if reference_name else [])
     if auto_prompt:
         _attach_references(graph, refs, ("20", "7"))
@@ -568,6 +577,15 @@ def minimax_graph(prompt, image_name, seed, megapixels=4.0,
                    edit_lock=["7", 1], feather=16, remove_tint=True),
         "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang-minimax"),
     }
+    if dmd or skin:
+        graph["40"] = node("LoraLoader", model=["1", 0], clip=["2", 0],
+                           lora_name=r"ideogram\ideogram-4.6-dev-dmd2-2steps.safetensors" if dmd else r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
+                           strength_model=1.0 if dmd else 0.65, strength_clip=0.0)
+        if dmd and skin:
+            graph["41"] = node("LoraLoader", model=["40", 0], clip=["2", 0],
+                               lora_name=r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
+                               strength_model=0.65, strength_clip=0.0)
+            graph["12"]["inputs"]["model"] = ["41", 0]
     refs = list(references) or ([(reference_name, reference_mp)] if reference_name else [])
     for slot, (name, mp) in enumerate(refs[:4]):
         ref = _reference_nodes(graph, name, mp, slot)
@@ -598,7 +616,7 @@ def outpaint_graph(prompt, canvas_name, mask_name, seed, lora_name=None,
                   **{"images.image1": ["5", 0]}),
         "8": node("GetImageSize", image=["5", 0]),
         "9": node("EmptyFlux2LatentImage", width=["8", 0], height=["8", 1], batch_size=1),
-        "10": node("Ideogram4Scheduler", steps=12, width=["8", 0], height=["8", 1],
+        "10": node("Ideogram4Scheduler", steps=2 if dmd else steps, width=["8", 0], height=["8", 1],
                    mu=1.25, std=2.25, alpha=0.25),
         "11": node("KSamplerSelect", sampler_name="euler"),
         "12": node("BasicGuider", model=["4", 0], conditioning=["7", 0]),
@@ -611,6 +629,15 @@ def outpaint_graph(prompt, canvas_name, mask_name, seed, lora_name=None,
                    mask=["24", 0]),
         "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang-outpaint"),
     }
+    if dmd or skin:
+        graph["40"] = node("LoraLoader", model=["1", 0], clip=["2", 0],
+                           lora_name=r"ideogram\ideogram-4.6-dev-dmd2-2steps.safetensors" if dmd else r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
+                           strength_model=1.0 if dmd else 0.65, strength_clip=0.0)
+        if dmd and skin:
+            graph["41"] = node("LoraLoader", model=["40", 0], clip=["2", 0],
+                               lora_name=r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
+                               strength_model=0.65, strength_clip=0.0)
+            graph["12"]["inputs"]["model"] = ["41", 0]
     refs = list(references) or ([(reference_name, reference_mp)] if reference_name else [])
     _attach_references(graph, refs, ("7",))
     return graph
@@ -1304,7 +1331,12 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                 else edit_prompt(instruction, meta, bool(reference_name), context_bounds)
             # 확정 설정: 맥락 크롭 2MP + Auto prompt + Snapback.
             # --megapixels를 명시할 때만 바꾼다.
-            backend = getattr(args, "backend", "ideogram") or "ideogram"
+            settings = {}
+            try:
+                settings = json.loads((Path(args.exchange) / "comfy-settings.json").read_text(encoding="utf-8"))
+            except Exception:
+                pass
+            backend = settings.get("backend") or getattr(args, "backend", "ideogram") or "ideogram"
             megapixels = args.megapixels if args.megapixels else (4.0 if backend == "minimax" else 2.0)
             status.update(percent=4, stage="uploading photo")
             image_name = upload(send_png, f"{output_id}-input.png")
@@ -1327,7 +1359,11 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                                        seedvr=bool(getattr(args, "seedvr", False)
                                                    or meta.get("seedvr")),
                                        auto_prompt=not bool(getattr(args, "no_auto_prompt", False)
-                                                            or meta.get("noAutoPrompt")))
+                                                            or meta.get("noAutoPrompt")),
+                                       steps=int(settings.get("steps") or 12),
+                                       sampler=settings.get("sampler") or "euler",
+                                       dmd=bool(settings.get("dmdLora")),
+                                       skin=bool(settings.get("skinLora")))
 
         meta["prompt"] = prompt
         write_json_atomic(job_dir / "job.json", meta)
