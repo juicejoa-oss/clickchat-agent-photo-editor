@@ -1,6 +1,7 @@
-//! 오른쪽 고정 스트립: Mark for AI / Reference / Next file.
+//! 왼쪽 고정 스트립: Mark for AI / Text area / Reference / Next file.
 //!
-//! 본문 오른쪽에 항상 같은 자리로 예약된다 (웹뷰가 열리면 웹뷰 왼쪽).
+//! 본문 왼쪽에 항상 같은 자리로 예약된다. 팝업 패널은 스트립 오른쪽
+//! (캔버스 쪽, 커서가 있는 쪽)으로 열린다.
 //! Mark는 평소 흰 바탕 검은 글씨, 지목하면 파란 바탕 "Marked"로 바뀌고,
 //! 다음 파일을 열면 흰색으로 돌아온다. Reference 버튼 아래 패널에 참조이미지
 //! 1개를 끌어다 넣으면 경로를 보관했다가 지목할 때 job에 포함시킨다
@@ -29,9 +30,12 @@ struct StripState {
     reference_open: bool,
     /// 참조 패널 슬롯들의 드롭 영역 (프레임 시작 시 드롭 가로채기가 쓴다).
     reference_rects: [Option<egui::Rect>; 4],
-    /// 말풍선 모드: 켜고 지목하면 선택 영역이 말풍선 자리·크기가 된다.
+    reference_panel_rect: Option<egui::Rect>,
+    /// 텍스트 위치 모드: 선택 영역이 글자를 넣을 자리·크기다.
+    /// 진짜 만화 말풍선을 그리는 도구가 아니다.
     speech_armed: bool,
     last_job_id: Option<String>,
+    last_job_bounds: Option<[i32; 4]>,
     comfy_open: bool,
     comfy_model: String,
     comfy_dmd: bool,
@@ -70,12 +74,17 @@ pub fn show_tips(ctx: &egui::Context) {
     let Some(pos) = ctx.pointer_latest_pos() else { return };
     let Some((rect, text)) = tips.iter().find(|(rect, _)| rect.contains(pos)) else { return };
     let width = 240.0_f32;
-    // 오른쪽 끝은 버튼 오른쪽과 웹뷰 스트립 왼쪽 중 더 왼쪽에서 끝난다.
-    let mut right = rect.right();
-    if let Some(strip_left) = crate::muse_panel::strip_left(ctx) {
-        right = right.min(strip_left - 4.0);
-    }
-    let x = (right - width).max(4.0);
+    // 왼쪽 스트립 버튼은 오른쪽 아래로, 위쪽 오른쪽 아이콘은 왼쪽 아래로
+    // 펼친다 (웹뷰 스트립이 열려 있으면 그 왼쪽에서 끝난다).
+    let x = if rect.left() < 200.0 {
+        rect.right() + 4.0
+    } else {
+        let mut right = rect.right();
+        if let Some(strip_left) = crate::muse_panel::strip_left(ctx) {
+            right = right.min(strip_left - 4.0);
+        }
+        (right - width).max(4.0)
+    };
     let y = rect.bottom() + 4.0;
     egui::Area::new(egui::Id::unique("photojanmang-hover-tip")).fixed_pos(egui::pos2(x, y)).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -94,16 +103,36 @@ pub fn take_reference_drop(ctx: &egui::Context, pos: Option<egui::Pos2>, paths: 
     if !st.reference_open {
         return false;
     }
-    let (Some(pos), Some(path)) = (pos, paths.first()) else { return false };
-    let Some(slot) = st.reference_rects.iter().position(|r| r.is_some_and(|r| r.contains(pos))) else { return false };
-    let Ok(bytes) = std::fs::read(path) else { return false };
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reference.png".into());
-    st.references[slot] = Some((name, bytes));
-    if let Some(job_id) = st.last_job_id.clone() {
+    if paths.is_empty() {
+        return false;
+    }
+    // 드롭 프레임에는 포인터 위치가 비어 있거나 마지막 호버 위치와
+    // 어긋날 수 있다. 칸 위면 그 칸부터, 패널 위거나 위치를 모르면
+    // 첫 빈 칸부터 순서대로 채운다. 패널이 열려 있는 동안의 드롭은
+    // 문서로 열지 않는다.
+    let on_panel = pos.is_none_or(|pos| {
+        st.reference_panel_rect.is_some_and(|r| r.contains(pos)) || st.reference_rects.iter().any(|r| r.is_some_and(|r| r.contains(pos)))
+    });
+    if !on_panel {
+        return false;
+    }
+    let start = pos
+        .and_then(|pos| st.reference_rects.iter().position(|r| r.is_some_and(|r| r.contains(pos))))
+        .or_else(|| st.references.iter().position(|r| r.is_none()))
+        .unwrap_or(0);
+    let mut filled = false;
+    for (offset, path) in paths.iter().take(4).enumerate() {
+        let slot = (start + offset) % 4;
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reference.png".into());
+        st.references[slot] = Some((name, bytes));
+        filled = true;
+    }
+    if filled && let Some(job_id) = st.last_job_id.clone() {
         let refs = st.references.clone();
         let _ = crate::agent_status::attach_references(&job_id, &refs);
     }
-    true
+    filled
 }
 
 const IMAGE_EXTS: [&str; 14] = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "psd", "psb", "ora", "kra", "avif", "heic"];
@@ -148,12 +177,58 @@ fn open_next_file(app: &mut PhotocraftApp) {
     }
 }
 
+fn selection_bounds(app: &PhotocraftApp) -> Option<[i32; 4]> {
+    let st = app.session.active()?;
+    let b = st.doc.selection.as_ref()?.content_bounds().intersect(&st.doc.bounds());
+    (!b.is_empty()).then_some([b.x0, b.y0, b.x1, b.y1])
+}
+
 fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let doc = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
+    let shared = state(ctx);
+    let (speech, last_job_id, last_bounds, already_marked) = shared
+        .lock()
+        .map(|st| (st.speech_armed, st.last_job_id.clone(), st.last_job_bounds, st.marked_doc.is_some() && st.marked_doc == doc))
+        .unwrap_or_default();
+    // Marked 상태에서 다시 누르면 해제한다. 아직 안 집어간 지목은
+    // 취소해 에이전트가 옛 지목을 처리하지 않게 한다.
+    if already_marked && !speech {
+        if let Some(job_id) = &last_job_id
+            && matches!(crate::agent_status::job_state(job_id).as_deref(), Some("marked" | "queued"))
+        {
+            let _ = crate::agent_status::request_cancel(job_id);
+        }
+        if let Ok(mut st) = shared.lock() {
+            st.marked_doc = None;
+            st.last_job_id = None;
+            st.last_job_bounds = None;
+        }
+        app.ui.status = "Mark cleared.".into();
+        app.ui.status_error = false;
+        return;
+    }
+    // 텍스트 위치를 따로 지정하는 경우: 편집 지목 뒤 텍스트 자리를
+    // 선택하고 Text area를 켠 채 Mark를 다시 누르면 새 지목을 만들지
+    // 않고 그 위치를 기존 지목에 붙인다 (한 번에 처리, 합성은 합집합).
+    // 텍스트만 따로 할 때는 앞 작업이 끝난 뒤라 아래 새 지목으로 간다.
+    if speech
+        && let Some(job_id) = &last_job_id
+        && matches!(crate::agent_status::job_state(job_id).as_deref(), Some("marked" | "queued"))
+        && let Some(text_bounds) = selection_bounds(app)
+        && Some(text_bounds) != last_bounds
+    {
+        match crate::agent_status::attach_text(job_id, Some(text_bounds)) {
+            Ok(()) => {
+                app.ui.status = "Text area attached to the mark. Give the edit and the text together in the chat.".into();
+                app.ui.status_error = false;
+            }
+            Err(e) => crate::notices::error(app, e),
+        }
+        return;
+    }
     match crate::menus::invoke(app, ctx, "edit.markForAgent", serde_json::json!({"agentName": "뮤망이", "panelLanguage": crate::i18n::current().code()})) {
         Ok(out) => {
-            let shared = state(ctx);
-            let (references, speech) = shared.lock().map(|st| (st.references.clone(), st.speech_armed)).unwrap_or_default();
+            let references = shared.lock().map(|st| st.references.clone()).unwrap_or_default();
             let mut note = String::new();
             if let Some(job_id) = out.get("jobId").and_then(serde_json::Value::as_str) {
                 match crate::agent_status::attach_references(job_id, &references) {
@@ -162,16 +237,16 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     Err(e) => note += &format!(" Reference images could not be attached: {e}"),
                 }
                 if speech {
-                    match crate::agent_status::attach_speech(job_id) {
-                        Ok(()) => note += " Speech bubble marked: give the line in the chat.",
-                        Err(e) => note += &format!(" Speech bubble could not be marked: {e}"),
+                    // 이 지목의 선택 영역 자체가 텍스트 자리다.
+                    match crate::agent_status::attach_text(job_id, selection_bounds(app)) {
+                        Ok(()) => note += " Text area marked: give the text in the chat. Text over a changed image: mark the edit and the text area together.",
+                        Err(e) => note += &format!(" Text area could not be marked: {e}"),
                     }
                 }
-            }
-            if let Some(job_id) = out.get("jobId").and_then(serde_json::Value::as_str)
-                && let Ok(mut st) = shared.lock()
-            {
-                st.last_job_id = Some(job_id.to_owned());
+                if let Ok(mut st) = shared.lock() {
+                    st.last_job_id = Some(job_id.to_owned());
+                    st.last_job_bounds = selection_bounds(app);
+                }
             }
             if let Ok(mut st) = shared.lock() {
                 st.marked_doc = doc;
@@ -183,14 +258,14 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-/// 본문 오른쪽에 스트립을 예약하고 나머지를 `run`에 넘긴다.
+/// 본문 왼쪽에 스트립을 예약하고 나머지를 `run`에 넘긴다.
 pub fn with_strip<R>(app: &mut PhotocraftApp, ui: &mut egui::Ui, run: impl FnOnce(&mut PhotocraftApp, &mut egui::Ui) -> R) -> R {
     let full = ui.max_rect();
     if full.width() < STRIP_WIDTH + 200.0 {
         return run(app, ui);
     }
-    let strip = egui::Rect::from_min_max(egui::pos2(full.right() - STRIP_WIDTH, full.top()), full.max);
-    let body = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - STRIP_WIDTH, full.bottom()));
+    let strip = egui::Rect::from_min_max(full.min, egui::pos2(full.left() + STRIP_WIDTH, full.bottom()));
+    let body = egui::Rect::from_min_max(egui::pos2(full.left() + STRIP_WIDTH, full.top()), full.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(*ui.layout()));
     child.set_clip_rect(body);
     let out = run(app, &mut child);
@@ -198,6 +273,13 @@ pub fn with_strip<R>(app: &mut PhotocraftApp, ui: &mut egui::Ui, run: impl FnOnc
     strip_ui.set_clip_rect(strip);
     show(app, &mut strip_ui, strip);
     out
+}
+
+/// 팝업 패널 배경: 바탕과 구분되는 회색.
+fn popup_frame(style: &egui::Style) -> egui::Frame {
+    egui::Frame::popup(style)
+        .fill(egui::Color32::from_rgb(0x4A, 0x4A, 0x52))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x8A, 0x8A, 0x94)))
 }
 
 fn white_button(label: &str, height: f32) -> egui::Button<'_> {
@@ -236,7 +318,7 @@ fn draw_icon(ui: &egui::Ui, center: egui::Pos2) {
 fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
     let ctx = ui.ctx().clone();
     ui.painter().rect_filled(strip, 0.0, ui.visuals().panel_fill);
-    ui.painter().vline(strip.left(), strip.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
+    ui.painter().vline(strip.right(), strip.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
 
     let active = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
     let shared = state(&ctx);
@@ -266,17 +348,17 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
     };
     let mark_resp =
         ui.add_enabled(has_doc, egui::Button::new(egui::RichText::new(label).color(ink).strong()).fill(fill).min_size(egui::vec2(STRIP_WIDTH - 24.0, 44.0)));
-    register_tip(&ctx, mark_resp.rect, "Mark the selected area for Muse. Give the instruction in the chat.");
+    register_tip(&ctx, mark_resp.rect, "Mark the selected area for Muse. Give the instruction in the chat. Click again while Marked to clear.");
     if mark_resp.clicked() {
         mark(app, &ctx);
     }
     ui.add_space(6.0);
 
-    // 말풍선: 켜고 영역을 지목하면 그 자리·크기에 말풍선+대사를 그린다.
+    // 텍스트 위치: 글자를 넣을 자리·크기 지정이다. 말풍선 그림이 아니다.
     let (speech_label, speech_fill, speech_ink) = if speech_armed {
-        ("Speech\nbubble ✓", egui::Color32::from_rgb(0x1E, 0x6F, 0xD9), egui::Color32::WHITE)
+        ("Text\narea ✓", egui::Color32::from_rgb(0x1E, 0x6F, 0xD9), egui::Color32::WHITE)
     } else {
-        ("Speech\nbubble", egui::Color32::WHITE, egui::Color32::BLACK)
+        ("Text\narea", egui::Color32::WHITE, egui::Color32::BLACK)
     };
     let speech_resp = ui.add_enabled(
         has_doc,
@@ -285,27 +367,41 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
     register_tip(
         &ctx,
         speech_resp.rect,
-        "Speech bubble: select where the bubble goes (place and size), turn this on, press Mark, then give the line in the chat.",
+        "Text area: select where the text goes (place and size), turn this on, press Mark, then give the text in the chat. It only marks the place; no speech bubble is drawn unless you ask for one.",
     );
-    if speech_resp.clicked()
-        && let Ok(mut st) = shared.lock()
-    {
-        st.speech_armed = !st.speech_armed;
-        if st.speech_armed
-            && let Some(job_id) = st.last_job_id.clone()
-        {
-            let _ = crate::agent_status::attach_speech(&job_id);
-        }
-        app.ui.status = if st.speech_armed {
-            "Speech bubble on. Select the bubble area, press Mark, then give the line in the chat.".into()
+    if speech_resp.clicked() {
+        let armed = shared.lock().map(|mut st| {
+            st.speech_armed = !st.speech_armed;
+            st.speech_armed
+        }).unwrap_or(false);
+        // 텍스트 자리를 먼저 선택해 둔 채 켜면, 아직 안 집어간 편집
+        // 지목에 그 위치를 바로 붙인다 (순서 독립).
+        let attached = if armed {
+            let (job_id, last_bounds) = shared.lock().map(|st| (st.last_job_id.clone(), st.last_job_bounds)).unwrap_or_default();
+            match (job_id, selection_bounds(app)) {
+                (Some(job_id), Some(text_bounds))
+                    if Some(text_bounds) != last_bounds
+                        && matches!(crate::agent_status::job_state(&job_id).as_deref(), Some("marked" | "queued")) =>
+                {
+                    crate::agent_status::attach_text(&job_id, Some(text_bounds)).is_ok()
+                }
+                _ => false,
+            }
         } else {
-            "Speech bubble off.".into()
+            false
+        };
+        app.ui.status = if attached {
+            "Text area attached to the mark. Give the edit and the text together in the chat.".into()
+        } else if armed {
+            "Text area on. Select where the text goes, press Mark, then give the text in the chat.".into()
+        } else {
+            "Text area off.".into()
         };
         app.ui.status_error = false;
     }
     ui.add_space(6.0);
 
-    // 참조이미지: 누르면 왼쪽으로 image1..image4 네 칸 패널이 열린다.
+    // 참조이미지: 누르면 오른쪽으로 image1..image4 네 칸 패널이 열린다.
     let ref_label = if ref_count > 0 { format!("Ref ✓{ref_count}\nimage") } else { "Ref\nimage".into() };
     let ref_resp = ui.add(white_button(&ref_label, 40.0));
     register_tip(&ctx, ref_resp.rect, "Reference images image1 to image4. Click to open the panel, then load or drop an image into each slot.");
@@ -341,15 +437,16 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
         show_reference_panel(app, &ctx, strip);
     } else if let Ok(mut st) = shared.lock() {
         st.reference_rects = [None; 4];
+        st.reference_panel_rect = None;
     }
 }
 
 fn show_comfy_panel(ctx: &egui::Context, strip: egui::Rect) {
     let shared = state(ctx);
     let width = 280.0;
-    let pos = egui::pos2((strip.left() - width - 8.0).max(4.0), strip.center().y - 160.0);
+    let pos = egui::pos2(strip.right() + 8.0, strip.center().y - 160.0);
     egui::Area::new(egui::Id::unique("photojanmang-comfy-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
+        popup_frame(ui.style()).show(ui, |ui| {
             ui.set_width(width - 16.0);
             ui.label(egui::RichText::new("ComfyUI settings").strong());
             if let Ok(mut st) = shared.lock() {
@@ -377,20 +474,23 @@ fn show_comfy_panel(ctx: &egui::Context, strip: egui::Rect) {
     });
 }
 
-/// 참조 패널: 스트립 왼쪽으로 열리는 image1..image4 네 칸.
+/// 참조 패널: 스트립 오른쪽으로 열리는 image1..image4 네 칸.
 /// 칸을 누르면 파일 선택, 끌어다 놓아도 된다. ✕로 비운다.
 fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, strip: egui::Rect) {
     let shared = state(ctx);
     let names: Vec<Option<String>> = shared.lock().map(|st| st.references.iter().map(|r| r.as_ref().map(|(n, _)| n.clone())).collect()).unwrap_or_default();
     let width = 320.0;
-    let pos = egui::pos2((strip.left() - width - 8.0).max(4.0), strip.center().y - 320.0);
+    let pos = egui::pos2(strip.right() + 8.0, (strip.center().y - 320.0).max(4.0));
     let mut load_slot: Option<usize> = None;
     let mut clear_slot: Option<usize> = None;
     egui::Area::new(egui::Id::unique("photojanmang-ref-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
+        popup_frame(ui.style()).show(ui, |ui| {
             ui.set_width(width - 16.0);
             ui.label(egui::RichText::new("Reference images").strong());
             ui.label(egui::RichText::new("Load or drop into a slot.").weak().small());
+            if let Ok(mut st) = shared.lock() {
+                st.reference_panel_rect = Some(egui::Rect::from_min_size(pos, egui::vec2(width, 640.0)));
+            }
             for slot in 0..4 {
                 ui.add_space(4.0);
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(width - 16.0, 120.0), egui::Sense::click());

@@ -668,6 +668,32 @@ STAGE_LABELS = {"20": "writing prompt (Magic Prompt)", "14": "generating",
                 "17": "saving"}
 
 
+def _rect(value):
+    if isinstance(value, (list, tuple)) and len(value) == 4:
+        try:
+            return [int(v) for v in value]
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def union_bounds(meta):
+    """편집 bounds와 텍스트 위치 textBounds의 합집합."""
+    bounds, text = _rect(meta.get("bounds")), _rect(meta.get("textBounds"))
+    if bounds and text:
+        return [min(bounds[0], text[0]), min(bounds[1], text[1]),
+                max(bounds[2], text[2]), max(bounds[3], text[3])]
+    return bounds or text
+
+
+def _bbox(rect, doc):
+    dw, dh = max(1, doc[2] - doc[0]), max(1, doc[3] - doc[1])
+    return [round(1000 * (rect[1] - doc[1]) / dh),
+            round(1000 * (rect[0] - doc[0]) / dw),
+            round(1000 * (rect[3] - doc[1]) / dh),
+            round(1000 * (rect[2] - doc[0]) / dw)]
+
+
 def edit_prompt(prompt, meta, has_reference=False, context_bounds=None):
     """맥락 크롭을 보내되, 지목 영역을 모델에게도 알려준다.
 
@@ -681,18 +707,13 @@ def edit_prompt(prompt, meta, has_reference=False, context_bounds=None):
     # 같은 틀을 쓴다. 지시만 던지면 모델이 범위를 넘겨 다시 그리거나
     # 물체를 경계에서 잘라 낸다.
     instruction = prompt.strip()
-    bounds = meta.get("bounds")
+    bounds = union_bounds(meta)
     doc = context_bounds or meta.get("documentBounds")
     if bounds and doc and len(bounds) == 4 and len(doc) == 4 \
             and list(bounds) != list(doc):
         dw = max(1, doc[2] - doc[0])
         dh = max(1, doc[3] - doc[1])
-        bbox = [
-            round(1000 * (bounds[1] - doc[1]) / dh),
-            round(1000 * (bounds[0] - doc[0]) / dw),
-            round(1000 * (bounds[3] - doc[1]) / dh),
-            round(1000 * (bounds[2] - doc[0]) / dw),
-        ]
+        bbox = _bbox(bounds, doc)
         scope = (
             f"Edit only inside the marked region bbox {bbox} "
             "(0-1000 coordinates, [y_min, x_min, y_max, x_max]). "
@@ -726,22 +747,39 @@ def edit_prompt(prompt, meta, has_reference=False, context_bounds=None):
             "requested object, style, or appearance from them and apply "
             "it to the first picture."
         )
-    return f"{scope} {keep} Instruction: {instruction}{reference} {containment}"
+    text_area = ""
+    text_bounds = _rect(meta.get("textBounds"))
+    if text_bounds and doc and len(doc) == 4:
+        text_area = (
+            f" Typeset any requested text only inside the text area bbox "
+            f"{_bbox(text_bounds, doc)} (0-1000 coordinates, "
+            "[y_min, x_min, y_max, x_max]), spelled exactly as written, "
+            "filling that area at a legible size. The text area only marks "
+            "the place: do not draw a speech bubble, box, or tail unless "
+            "the instruction explicitly asks for one. Add no other text, "
+            "letters, or watermark anywhere."
+        )
+    return f"{scope} {keep} Instruction: {instruction}{reference} {containment}{text_area}"
 
 
 def speech_prompt(prompt, meta, context_bounds=None):
-    """말풍선: 선택 영역이 자리·크기, 지시문이 대사(정확한 글자)다.
-    Ideogram의 글자·디자인 강점을 쓴다. 대사는 번역하지 않고 그대로."""
+    """텍스트 위치 지목: 선택 영역이 글자 자리·크기다. 진짜 만화
+    말풍선을 그리는 게 아니다. 지시가 말풍선을 말할 때만 그린다.
+    글자는 번역하지 않고 그대로 조판한다."""
     text = prompt.strip()
-    base = edit_prompt(
-        "Draw one clean comic speech bubble inside the marked region, "
-        "sized to fill that region, with a small tail pointing toward the "
-        "speaker. Inside the bubble, typeset exactly this text, spelled "
-        f"exactly as written, large and legible: \u201c{text}\u201d. "
-        "White bubble fill, thin dark outline, dark text. "
-        "Do not add any other text, letters, or watermark anywhere.",
-        meta, has_reference=False, context_bounds=context_bounds)
-    return base
+    wants_bubble = any(word in text.lower() for word in
+                       ("말풍선", "speech bubble", "comic bubble"))
+    if wants_bubble:
+        instruction = (
+            "Draw one clean comic speech bubble inside the marked text "
+            "area, sized to fill that area, with a small tail pointing "
+            "toward the speaker. Inside the bubble, typeset exactly "
+            f"this text, spelled exactly as written: \u201c{text}\u201d."
+        )
+    else:
+        instruction = text
+    return edit_prompt(instruction, meta, has_reference=False,
+                       context_bounds=context_bounds)
 
 
 def outpaint_prompt(prompt, has_reference=False):
@@ -868,7 +906,7 @@ def context_crop(input_png, meta, margin_ratio=0.35):
     선택 주변 맥락까지만 잘라 보내고, 결과는 편집기가 선택 안쪽만
     레이어로 얹는다. 선택이 문서 전체와 같으면 자를 것이 없어 None.
     """
-    bounds, doc = meta.get("bounds"), meta.get("documentBounds")
+    bounds, doc = union_bounds(meta), meta.get("documentBounds")
     if meta.get("wholeDocument") or not bounds or not doc \
             or len(bounds) != 4 or len(doc) != 4:
         return None
@@ -1158,7 +1196,13 @@ def job_mode(args, meta, pad, rotate_deg):
     if args.mode:
         return args.mode
     mode = str(meta.get("mode") or meta.get("kind") or meta.get("task") or "").lower()
-    if mode in ("speech", "speech-bubble", "bubble") or meta.get("speechBubble"):
+    if mode in ("speech", "speech-bubble", "bubble", "text") or meta.get("textArea"):
+        # 편집 지목에 텍스트 위치만 붙은 경우(bounds != textBounds)는
+        # 한 번에 처리하는 edit다. 텍스트만 지목하면 speech 경로
+        # (말풍선 강제 없는 텍스트 조판)를 쓴다.
+        if _rect(meta.get("textBounds")) and _rect(meta.get("bounds")) \
+                and _rect(meta.get("textBounds")) != _rect(meta.get("bounds")):
+            return "edit"
         return "speech"
     if mode in ("outpaint", "rotate", "expand", "outpainting"):
         return "outpaint"
@@ -1373,7 +1417,8 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
         (out_dir / "result.png").write_bytes(png)
         result = {"id": output_id, "sourceJobId": job_id, "state": "done",
                   "documentName": meta.get("documentName", ""),
-                  "bounds": bounds,
+                  "bounds": union_bounds(meta) if mode in ("edit", "speech") else bounds,
+                  "textBounds": _rect(meta.get("textBounds")),
                   "documentBounds": meta.get("documentBounds"),
                   # 지목 당시 값을 그대로 넘긴다. 선택이 있으면 편집기가
                   # 마스크 안쪽만 얹고 선택 밖은 투명하게 막는다.

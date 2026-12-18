@@ -357,19 +357,45 @@ pub fn save_comfy_settings(value: &Value) -> Result<(), String> {
     write_json(&dir.join("comfy-settings.json"), value)
 }
 
-/// 말풍선 지목: 선택 영역이 말풍선의 자리·크기다. 대사는 채팅으로 받는다.
-pub fn attach_speech(job_id: &str) -> Result<(), String> {
+/// 작업 상태 (marked/queued/working/done/imported...). 없으면 None.
+pub fn job_state(job_id: &str) -> Option<String> {
+    let dir = job_dir(job_id)?;
+    read_json(&dir.join("job.json")).and_then(|job| str_field(&job, "state"))
+}
+
+/// 텍스트 위치 지목: 선택 영역이 글자를 넣을 자리·크기다. 진짜 만화
+/// 말풍선을 그리는 도구가 아니다. 위치 좌표(textBounds)를 job에 따로
+/// 실어야 합성이 글자를 잘라내지 않는다. 글자는 채팅 지시로 받는다.
+pub fn attach_text(job_id: &str, text_bounds: Option<[i32; 4]>) -> Result<(), String> {
     let dir = job_dir(job_id).ok_or("Agent exchange folder is unavailable")?;
-    write_json(&dir.join("speech.json"), &serde_json::json!({"speechBubble": true, "mode": "speech"}))?;
+    let record = serde_json::json!({
+        "mode": "text", "textArea": true, "speechBubble": false,
+        "textBounds": text_bounds,
+    });
+    write_json(&dir.join("speech.json"), &record)?;
     let job_path = dir.join("job.json");
     if let Some(mut job) = read_json(&job_path)
         && let Some(obj) = job.as_object_mut()
     {
-        obj.insert("mode".into(), Value::String("speech".into()));
-        obj.insert("speechBubble".into(), Value::Bool(true));
+        // 의상 교체 등 편집 지목에 텍스트 위치를 붙인 경우 mode는 edit로
+        // 남긴다 (한 번에 처리). 텍스트만 지목한 job은 bounds 자체가
+        // 텍스트 자리라 textBounds가 bounds와 같아진다.
+        if obj.get("mode").and_then(Value::as_str).is_none() && text_bounds.is_some() {
+            obj.insert("mode".into(), Value::String("edit".into()));
+        }
+        obj.insert("textArea".into(), Value::Bool(true));
+        obj.insert("speechBubble".into(), Value::Bool(false));
+        if let Some(bounds) = text_bounds {
+            obj.insert("textBounds".into(), serde_json::json!(bounds));
+        }
         let _ = write_json(&job_path, &job);
     }
     Ok(())
+}
+
+/// 옛 이름 호환: 위치 없이 플래그만 붙인다.
+pub fn attach_speech(job_id: &str) -> Result<(), String> {
+    attach_text(job_id, None)
 }
 
 #[cfg(test)]

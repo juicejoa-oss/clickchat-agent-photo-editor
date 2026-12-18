@@ -750,7 +750,7 @@ fn meta_rect(meta: &Value, key: &str) -> Option<Rect> {
 /// true로 강제해 선택 밖 얼굴이 차이 알파 반투명으로 겹쳤다. bounds가
 /// 문서보다 작으면 플래그와 무관하게 선택 결과로 본다.
 fn is_selection_result(mode: &str, bounds: Option<Rect>, doc_rect: Rect) -> bool {
-    matches!(mode, "edit" | "speech" | "")
+    matches!(mode, "edit" | "speech" | "text" | "")
         && bounds.is_some_and(|b| {
             let inside = b.intersect(&doc_rect);
             !inside.is_empty() && inside != doc_rect
@@ -805,6 +805,10 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
         let whole_document = meta["wholeDocument"].as_bool() == Some(true);
         let mode = meta["mode"].as_str().unwrap_or("");
         let bounds = meta_rect(&meta, "bounds");
+        // 텍스트 위치 영역: 편집 영역과 따로 지정됐으면 합성 패치는
+        // 둘의 합집합이다. 안 그러면 선택 밖 빈 배경에 그려진 글자가
+        // 합성에서 잘린다.
+        let text_bounds = meta_rect(&meta, "textBounds").map(|b| b.intersect(&s.active().map(|st| st.doc.bounds()).unwrap_or(b))).filter(|b| !b.is_empty());
         let result_bounds = meta_rect(&meta, "resultBounds").or_else(|| meta_rect(&meta, "contextBounds"));
         let result_bytes = std::fs::read(dir.join("result.png")).map_err(|e| bad(CMD, e.to_string()))?;
         let (out_w, out_h, rgb) = decode_png(&result_bytes)?;
@@ -817,7 +821,16 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
         let patch = if mode == "outpaint" {
             bounds.unwrap_or(doc_rect)
         } else if selection_result {
-            bounds.unwrap_or(doc_rect).intersect(&doc_rect)
+            let edit_patch = bounds.unwrap_or(doc_rect).intersect(&doc_rect);
+            match text_bounds {
+                Some(text) => Rect {
+                    x0: edit_patch.x0.min(text.x0),
+                    y0: edit_patch.y0.min(text.y0),
+                    x1: edit_patch.x1.max(text.x1),
+                    y1: edit_patch.y1.max(text.y1),
+                },
+                None => edit_patch,
+            }
         } else if whole_document {
             doc_rect
         } else {
@@ -851,6 +864,18 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
         } else {
             vec![1.0; patch.width() as usize * patch.height() as usize]
         };
+        let mut alpha = alpha;
+        if selection_result && let Some(text) = text_bounds {
+            let pw = patch.width() as usize;
+            for y in 0..patch.height() as usize {
+                for x in 0..pw {
+                    let (doc_x, doc_y) = (patch.x0 + x as i32, patch.y0 + y as i32);
+                    if doc_x >= text.x0 && doc_x < text.x1 && doc_y >= text.y0 && doc_y < text.y1 {
+                        alpha[y * pw + x] = 1.0;
+                    }
+                }
+            }
+        }
         let planes: [Vec<f32>; 3] = [rgb.iter().map(|p| p[0]).collect(), rgb.iter().map(|p| p[1]).collect(), rgb.iter().map(|p| p[2]).collect()];
         // 결과 이미지는 맥락 크롭(contextBounds)에 대응한다. 옛 결과는
         // 문서 전체에 대응하므로 resultBounds가 없으면 문서로 본다.
@@ -966,6 +991,7 @@ mod tests {
         let coat = Rect { x0: 281, y0: 611, x1: 1713, y1: 2048 };
         assert!(is_selection_result("edit", Some(coat), doc_rect));
         assert!(is_selection_result("speech", Some(coat), doc_rect));
+        assert!(is_selection_result("text", Some(coat), doc_rect));
         assert!(!is_selection_result("edit", Some(doc_rect), doc_rect));
         assert!(!is_selection_result("outpaint", Some(coat), doc_rect));
         assert!(!is_selection_result("edit", None, doc_rect));
