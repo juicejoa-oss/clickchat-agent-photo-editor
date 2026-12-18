@@ -351,6 +351,12 @@ pub fn attach_references(job_id: &str, slots: &[Option<(String, Vec<u8>)>]) -> R
     Ok(count)
 }
 
+/// 저장된 Comfy 설정. 없으면 None (편집기가 기본값으로 연다).
+pub fn load_comfy_settings() -> Option<Value> {
+    let dir = photocraft_engine::ai_queue::exchange_dir()?;
+    read_json(&dir.join("comfy-settings.json"))
+}
+
 pub fn save_comfy_settings(value: &Value) -> Result<(), String> {
     let dir = photocraft_engine::ai_queue::exchange_dir().ok_or("Agent exchange folder is unavailable")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

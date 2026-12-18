@@ -85,6 +85,10 @@ MODELS = {
     "minimax_model": "minimax_h3_image_pruned_int8_convrot.safetensors",
     "minimax_clip": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
     "minimax_vae": "ostris_h3_image_vae_fp16.safetensors",
+    # MiniMax Fast(2스텝 pDMD) LoRA. PC D:\models\loras\minimax_image에 있다.
+    "minimax_fast_lora": r"minimax_image\minimax_h3_pdmd_2nfe_comfyui.safetensors",
+    "ideogram_dmd_lora": r"ideogram\ideogram-4.6-dev-dmd2-2steps.safetensors",
+    "ideogram_skin_lora": r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
     "seedvr_model": r"seedvr\seedvr2_3b_int8_convrot.safetensors",
     "seedvr_vae": r"seedvr\seedvr2_ema_vae_fp16.safetensors",
 }
@@ -457,9 +461,56 @@ def attach_seedvr(graph, source_id="16", save_id="17"):
     return graph
 
 
+# Comfy settings 드롭다운과 같은 값만 받는다. 모르는 값은 기본값으로 되돌린다.
+SAMPLERS = ("euler", "dpmpp_2m", "uni_pc")
+# ComfyUI BasicScheduler의 scheduler 값 전부. "default"는 워크플로 기본
+# 스케줄(Ideogram4Scheduler / MiniMax ManualSigmas)을 그대로 쓴다.
+SCHEDULERS = ("simple", "sgm_uniform", "karras", "exponential",
+              "ddim_uniform", "beta", "normal", "linear_quadratic", "kl_optimal")
+
+
+def _sampler(name):
+    return name if name in SAMPLERS else "euler"
+
+
+def _scheduler(name):
+    return name if name in SCHEDULERS else "default"
+
+
+def _steps(steps, two_step=False):
+    try:
+        value = int(steps)
+    except (TypeError, ValueError):
+        value = 2 if two_step else 12
+    return max(1, min(50, value))
+
+
+def _apply_loras(graph, base_id, clip_id, loras):
+    """LoRA를 순서대로 모델 체인에 얹고 마지막 노드 id를 돌려준다.
+    노드 번호 60번대는 SeedVR(40번대)·참조(22번대)와 겹치지 않는다."""
+    current = base_id
+    for index, (lora_name, strength) in enumerate(loras):
+        node_id = str(60 + index)
+        graph[node_id] = node("LoraLoader", model=[current, 0], clip=[clip_id, 0],
+                              lora_name=lora_name, strength_model=strength,
+                              strength_clip=0.0)
+        current = node_id
+    return current
+
+
+def _ideogram_loras(dmd, skin):
+    loras = []
+    if dmd:
+        loras.append((MODELS["ideogram_dmd_lora"], 1.0))
+    if skin:
+        loras.append((MODELS["ideogram_skin_lora"], 0.65))
+    return loras
+
+
 def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
                    reference_name=None, reference_mp=1.0, references=(),
-                   seedvr=False, auto_prompt=True, steps=12, sampler="euler", dmd=False, skin=False):
+                   seedvr=False, auto_prompt=True, steps=12, sampler="euler",
+                   scheduler="default", dmd=False, skin=False):
     # AusBoss Edit Only 워크플로의 핵심 편집 서브그래프만 추출한 API 그래프.
     # 설명 타일·Compare·SeedVR2 업스케일·bf16 스위치는 뺐다.
     # 프롬프트는 에이전트가 영어로 다듬고 Magic Prompt가 JSON 캡션으로 바꾸며,
@@ -495,10 +546,8 @@ def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
                   **{"images.image1": ["5", 0]}),
         "8": node("GetImageSize", image=["5", 0]),
         "9": node("EmptyFlux2LatentImage", width=["8", 0], height=["8", 1], batch_size=1),
-        "10": node("Ideogram4Scheduler", steps=2 if dmd else steps, width=["8", 0], height=["8", 1],
-                   mu=1.25, std=2.25, alpha=0.25),
-        "11": node("KSamplerSelect", sampler_name=sampler),
-        "12": node("BasicGuider", model=["40", 0] if (dmd or skin) else ["1", 0], conditioning=["7", 0]),
+        "11": node("KSamplerSelect", sampler_name=_sampler(sampler)),
+        "12": node("BasicGuider", model=["1", 0], conditioning=["7", 0]),
         "13": node("RandomNoise", noise_seed=seed),
         "14": node("SamplerCustomAdvanced", noise=["13", 0], guider=["12", 0],
                    sampler=["11", 0], sigmas=["10", 0], latent_image=["9", 0]),
@@ -508,15 +557,19 @@ def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
                    change_threshold=15, blur=8, feather=60, shade_match=True),
         "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang"),
     }
-    if dmd or skin:
-        graph["40"] = node("LoraLoader", model=["1", 0], clip=["2", 0],
-                           lora_name=r"ideogram\ideogram-4.6-dev-dmd2-2steps.safetensors" if dmd else r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
-                           strength_model=1.0 if dmd else 0.65, strength_clip=0.0)
-        if dmd and skin:
-            graph["41"] = node("LoraLoader", model=["40", 0], clip=["2", 0],
-                               lora_name=r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
-                               strength_model=0.65, strength_clip=0.0)
-            graph["12"]["inputs"]["model"] = ["41", 0]
+    # DMD와 Skin은 동시에 얹을 수 있다. Steps는 편집기가 DMD를 켤 때
+    # 2로 옮겨 저장하므로 그 값을 그대로 쓴다.
+    model_id = _apply_loras(graph, "1", "2", _ideogram_loras(dmd, skin))
+    graph["12"]["inputs"]["model"] = [model_id, 0]
+    step_count = _steps(steps, two_step=dmd)
+    if _scheduler(scheduler) == "default":
+        graph["10"] = node("Ideogram4Scheduler", steps=step_count,
+                           width=["8", 0], height=["8", 1],
+                           mu=1.25, std=2.25, alpha=0.25)
+    else:
+        graph["10"] = node("BasicScheduler", model=[model_id, 0],
+                           scheduler=_scheduler(scheduler), steps=step_count,
+                           denoise=1.0)
     refs = list(references) or ([(reference_name, reference_mp)] if reference_name else [])
     if auto_prompt:
         _attach_references(graph, refs, ("20", "7"))
@@ -533,10 +586,16 @@ def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
 
 
 def minimax_graph(prompt, image_name, seed, megapixels=4.0,
-                  reference_name=None, reference_mp=1.0, references=()):
+                  reference_name=None, reference_mp=1.0, references=(),
+                  steps=12, sampler="euler", scheduler="default",
+                  fast_lora=False):
     # AusBoss MiniMax-H3-Image Generate+Edit의 편집 경로만 추출.
     # Edit Lock(auto) + EditLockRestore, Ostris VAE, 텍스트 인코더 int8,
     # Auto prompt 없음(에이전트 verbatim), SeedVR 없음, grain cleanup Medium.
+    # 기본값(Fast LoRA 끔 + Default scheduler)에서는 워크플로의
+    # ManualSigmas 3단 분할 경로를 그대로 쓴다. Fast LoRA를 켜거나
+    # Scheduler를 고르면 BasicScheduler 한 단으로 바꾼다. Fast LoRA는
+    # pDMD 2스텝이라 simple 스케줄 + Steps(편집기가 2로 옮긴 값)가 짝이다.
     graph = {
         "1": node("UNETLoader", unet_name=MODELS["minimax_model"], weight_dtype="default"),
         "2": node("CLIPLoader", clip_name=MODELS["minimax_clip"], type="minimax"),
@@ -553,39 +612,42 @@ def minimax_graph(prompt, image_name, seed, megapixels=4.0,
         "6": node("MiniMaxH3ImageConditioning", clip=["2", 0], vae=["3", 0],
                   prompt=prompt, width=["8", 0], height=["8", 1],
                   **{"images.image_1": ["5", 0]}),
-        "7": node("AUSBOSS_NODES_EditLock", model=["1", 0], vae=["3", 0],
-                  image=["5", 0], lock="auto", tolerance=1.0),
         "12": node("BasicGuider", model=["7", 0], conditioning=["6", 0]),
         "13": node("RandomNoise", noise_seed=seed),
-        "11": node("KSamplerSelect", sampler_name="euler"),
-        "10": node("ManualSigmas",
-                   sigmas="1.0, 0.967524, 0.887549, 0.75, 0.532774, 0.232009, 0.0"),
-        "30": node("SplitSigmas", sigmas=["10", 0], step=2),
-        "31": node("SplitSigmas", sigmas=["30", 1], step=3),
-        "32": node("SamplerCustomAdvanced", noise=["13", 0], guider=["12", 0],
-                   sampler=["11", 0], sigmas=["30", 0], latent_image=["6", 1]),
-        "33": node("SamplerLCM", s_noise=0.95, s_noise_end=0.95, noise_clip_std=0),
-        "34": node("SamplerCustom", model=["7", 0], add_noise=False,
-                   noise_seed=seed, cfg=1.0, positive=["6", 0],
-                   negative=["6", 0], sampler=["33", 0], sigmas=["31", 0],
-                   latent_image=["32", 0]),
-        "35": node("DisableNoise"),
-        "36": node("SamplerCustomAdvanced", noise=["35", 0], guider=["12", 0],
-                   sampler=["11", 0], sigmas=["31", 1], latent_image=["34", 0]),
+        "11": node("KSamplerSelect", sampler_name=_sampler(sampler)),
         "15": node("VAEDecode", samples=["36", 0], vae=["3", 0]),
         "16": node("AUSBOSS_NODES_EditLockRestore", image=["15", 0],
                    edit_lock=["7", 1], feather=16, remove_tint=True),
         "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang-minimax"),
     }
-    if dmd or skin:
-        graph["40"] = node("LoraLoader", model=["1", 0], clip=["2", 0],
-                           lora_name=r"ideogram\ideogram-4.6-dev-dmd2-2steps.safetensors" if dmd else r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
-                           strength_model=1.0 if dmd else 0.65, strength_clip=0.0)
-        if dmd and skin:
-            graph["41"] = node("LoraLoader", model=["40", 0], clip=["2", 0],
-                               lora_name=r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
-                               strength_model=0.65, strength_clip=0.0)
-            graph["12"]["inputs"]["model"] = ["41", 0]
+    # Ideogram용 LoRA가 아니라 MiniMax Fast LoRA만 얹는다.
+    loras = [(MODELS["minimax_fast_lora"], 1.0)] if fast_lora else []
+    model_id = _apply_loras(graph, "1", "2", loras)
+    graph["7"] = node("AUSBOSS_NODES_EditLock", model=[model_id, 0], vae=["3", 0],
+                      image=["5", 0], lock="auto", tolerance=1.0)
+    chosen = _scheduler(scheduler)
+    if fast_lora or chosen != "default":
+        graph["10"] = node("BasicScheduler", model=[model_id, 0],
+                           scheduler=chosen if chosen != "default" else "simple",
+                           steps=_steps(steps, two_step=fast_lora), denoise=1.0)
+        graph["36"] = node("SamplerCustomAdvanced", noise=["13", 0],
+                           guider=["12", 0], sampler=["11", 0],
+                           sigmas=["10", 0], latent_image=["6", 1])
+    else:
+        graph["10"] = node("ManualSigmas",
+                           sigmas="1.0, 0.967524, 0.887549, 0.75, 0.532774, 0.232009, 0.0")
+        graph["30"] = node("SplitSigmas", sigmas=["10", 0], step=2)
+        graph["31"] = node("SplitSigmas", sigmas=["30", 1], step=3)
+        graph["32"] = node("SamplerCustomAdvanced", noise=["13", 0], guider=["12", 0],
+                           sampler=["11", 0], sigmas=["30", 0], latent_image=["6", 1])
+        graph["33"] = node("SamplerLCM", s_noise=0.95, s_noise_end=0.95, noise_clip_std=0)
+        graph["34"] = node("SamplerCustom", model=["7", 0], add_noise=False,
+                           noise_seed=seed, cfg=1.0, positive=["6", 0],
+                           negative=["6", 0], sampler=["33", 0], sigmas=["31", 0],
+                           latent_image=["32", 0])
+        graph["35"] = node("DisableNoise")
+        graph["36"] = node("SamplerCustomAdvanced", noise=["35", 0], guider=["12", 0],
+                           sampler=["11", 0], sigmas=["31", 1], latent_image=["34", 0])
     refs = list(references) or ([(reference_name, reference_mp)] if reference_name else [])
     for slot, (name, mp) in enumerate(refs[:4]):
         ref = _reference_nodes(graph, name, mp, slot)
@@ -594,7 +656,9 @@ def minimax_graph(prompt, image_name, seed, megapixels=4.0,
 
 
 def outpaint_graph(prompt, canvas_name, mask_name, seed, lora_name=None,
-                   reference_name=None, reference_mp=1.0, references=()):
+                   reference_name=None, reference_mp=1.0, references=(),
+                   steps=12, sampler="euler", scheduler="default",
+                   dmd=False, skin=False):
     # AusBoss Rotate+Outpaint 워크플로의 핵심 그래프: 회전·패딩으로 만든
     # 회색 캔버스(canvas)와 새 영역 마스크를 스크립트가 준비해 넘기고,
     # Outpaint LoRA(0.5)를 얹은 Ideogram이 회색을 채운다. 프롬프트는
@@ -616,9 +680,7 @@ def outpaint_graph(prompt, canvas_name, mask_name, seed, lora_name=None,
                   **{"images.image1": ["5", 0]}),
         "8": node("GetImageSize", image=["5", 0]),
         "9": node("EmptyFlux2LatentImage", width=["8", 0], height=["8", 1], batch_size=1),
-        "10": node("Ideogram4Scheduler", steps=2 if dmd else steps, width=["8", 0], height=["8", 1],
-                   mu=1.25, std=2.25, alpha=0.25),
-        "11": node("KSamplerSelect", sampler_name="euler"),
+        "11": node("KSamplerSelect", sampler_name=_sampler(sampler)),
         "12": node("BasicGuider", model=["4", 0], conditioning=["7", 0]),
         "13": node("RandomNoise", noise_seed=seed),
         "14": node("SamplerCustomAdvanced", noise=["13", 0], guider=["12", 0],
@@ -629,15 +691,17 @@ def outpaint_graph(prompt, canvas_name, mask_name, seed, lora_name=None,
                    mask=["24", 0]),
         "17": node("SaveImage", images=["16", 0], filename_prefix="photojanmang-outpaint"),
     }
-    if dmd or skin:
-        graph["40"] = node("LoraLoader", model=["1", 0], clip=["2", 0],
-                           lora_name=r"ideogram\ideogram-4.6-dev-dmd2-2steps.safetensors" if dmd else r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
-                           strength_model=1.0 if dmd else 0.65, strength_clip=0.0)
-        if dmd and skin:
-            graph["41"] = node("LoraLoader", model=["40", 0], clip=["2", 0],
-                               lora_name=r"ideogram\ideogram-4.6-dev-skin-texture.safetensors",
-                               strength_model=0.65, strength_clip=0.0)
-            graph["12"]["inputs"]["model"] = ["41", 0]
+    model_id = _apply_loras(graph, "4", "2", _ideogram_loras(dmd, skin))
+    graph["12"]["inputs"]["model"] = [model_id, 0]
+    step_count = _steps(steps, two_step=dmd)
+    if _scheduler(scheduler) == "default":
+        graph["10"] = node("Ideogram4Scheduler", steps=step_count,
+                           width=["8", 0], height=["8", 1],
+                           mu=1.25, std=2.25, alpha=0.25)
+    else:
+        graph["10"] = node("BasicScheduler", model=[model_id, 0],
+                           scheduler=_scheduler(scheduler), steps=step_count,
+                           denoise=1.0)
     refs = list(references) or ([(reference_name, reference_mp)] if reference_name else [])
     _attach_references(graph, refs, ("7",))
     return graph
@@ -1385,16 +1449,21 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
             megapixels = args.megapixels if args.megapixels else (4.0 if backend == "minimax" else 2.0)
             status.update(percent=4, stage="uploading photo")
             image_name = upload(send_png, f"{output_id}-input.png")
+            loras = settings.get("loras") if isinstance(settings.get("loras"), list) else []
             if backend == "minimax":
                 try:
                     post_json("/free", {"unload_models": True, "free_memory": True})
                 except Exception:
                     pass
-                graph = minimax_graph(prompt, image_name, seed,
-                                      megapixels=megapixels,
-                                      reference_name=reference_name,
-                                      reference_mp=reference_mp,
-                                      references=references)
+                graph = minimax_graph(
+                    prompt, image_name, seed, megapixels=megapixels,
+                    reference_name=reference_name, reference_mp=reference_mp,
+                    references=references,
+                    steps=settings.get("steps") or 12,
+                    sampler=settings.get("sampler") or "euler",
+                    scheduler=settings.get("scheduler") or "default",
+                    fast_lora=bool(settings.get("minimaxFastLora")
+                                   or "minimax-fast" in loras))
             else:
                 graph = ideogram_graph(prompt, image_name, seed,
                                        megapixels=megapixels,
@@ -1405,10 +1474,11 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                                                    or meta.get("seedvr")),
                                        auto_prompt=not bool(getattr(args, "no_auto_prompt", False)
                                                             or meta.get("noAutoPrompt")),
-                                       steps=int(settings.get("steps") or 12),
+                                       steps=settings.get("steps") or 12,
                                        sampler=settings.get("sampler") or "euler",
-                                       dmd=bool(settings.get("dmdLora")),
-                                       skin=bool(settings.get("skinLora")))
+                                       scheduler=settings.get("scheduler") or "default",
+                                       dmd=bool(settings.get("dmdLora") or "dmd" in loras),
+                                       skin=bool(settings.get("skinLora") or "skin" in loras))
 
         meta["prompt"] = prompt
         write_json_atomic(job_dir / "job.json", meta)
