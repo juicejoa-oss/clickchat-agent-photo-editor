@@ -3,7 +3,7 @@
 //! 선택 영역 수정은 전체 사진을 맥락으로 보내 편집한다. 선택 영역 결과는
 //! 선택 안쪽만 새 레이어로 합성한다.
 
-use super::{Document, EngineError, Layer, PixelFormat, Rect, Result, Session, Surface, Value, bad, json};
+use super::{Document, EngineError, Layer, LayerContent, PixelFormat, Rect, Result, Session, Surface, Value, bad, json};
 use base64::Engine as _;
 use photocraft_algo::matting::gaussian_blur;
 
@@ -584,6 +584,66 @@ fn result_layer_name(meta: &Value) -> String {
     if text.chars().count() > 48 { format!("{}…", text.chars().take(47).collect::<String>().trim_end()) } else { text }
 }
 
+/// 에이전트 결과 레이어 표시. 같은 지목을 재처리하면 이전 중간 결과
+/// 레이어를 새 결과로 교체해 레이어가 쌓이지 않게 한다. 레이어 XMP에
+/// 지목 id를 남기므로 저장·다시 열기 뒤에도 같은 작업인지 알 수 있다.
+const RESULT_XMP_NS: &str = "urn:photojanmang:result";
+
+fn result_layer_xmp(source_job: &str) -> std::sync::Arc<str> {
+    let escaped = source_job.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    format!(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:photojanmang=\"{RESULT_XMP_NS}\" photojanmang:sourceJobId=\"{escaped}\"/></rdf:RDF></x:xmpmeta>"
+    )
+    .into()
+}
+
+fn layer_source_job(layer: &Layer) -> Option<String> {
+    let xmp = layer.xmp.as_deref()?;
+    if !xmp.contains(RESULT_XMP_NS) {
+        return None;
+    }
+    let rest = xmp.split("photojanmang:sourceJobId=\"").nth(1)?;
+    let raw = rest.split('"').next()?;
+    Some(raw.replace("&quot;", "\"").replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&"))
+}
+
+/// 결과 레이어 이름의 바탕 이름. 편집기가 붙인 번호(" 1"), 재시도 번호
+/// (" (2)"), 최종 표시(" (최종)")를 떼어 같은 작업의 옛 레이어를 찾는다.
+fn base_result_name(name: &str) -> &str {
+    let mut base = name.trim();
+    loop {
+        let stripped = if let Some(b) = base.strip_suffix(" (최종)").or_else(|| base.strip_suffix(" (final)")) {
+            b
+        } else if base.ends_with(')') {
+            match base.rfind(" (") {
+                Some(i) if base[i + 2..base.len() - 1].bytes().all(|c| c.is_ascii_digit()) && i + 2 < base.len() - 1 => &base[..i],
+                _ => base,
+            }
+        } else if let Some((b, n)) = base.rsplit_once(' ') {
+            if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) { b } else { base }
+        } else {
+            base
+        };
+        if stripped == base {
+            return base;
+        }
+        base = stripped.trim_end();
+    }
+}
+
+/// 새 결과가 교체해야 할 이전 레이어인가. 표시가 있는 레이어는 같은
+/// 지목이면 교체한다(복사본은 이름에 copy가 붙어 남는다). 표시가 없는
+/// 옛 빌드 레이어는 재처리임이 명시된 경우에만 같은 바탕 이름으로 찾는다.
+fn is_superseded_result(layer: &Layer, source_job: &str, base_name: &str, replace_legacy: bool) -> bool {
+    if !matches!(layer.content, LayerContent::Raster(_)) {
+        return false;
+    }
+    if layer_source_job(layer).as_deref() == Some(source_job) {
+        return !layer.name.ends_with(" copy") && !layer.name.rsplit_once(" copy ").is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+    }
+    replace_legacy && layer.xmp.is_none() && base_result_name(&layer.name) == base_name
+}
+
 /// 원본과 결과의 픽셀 차이 -> 합성 알파. 안 바뀐 부분은 투명해져 원본
 /// 해상도가 그대로 보이고, 바뀐 부분만 결과 레이어에 남는다.
 fn diff_alpha(diff: f32) -> f32 {
@@ -881,13 +941,39 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
         // 문서 전체에 대응하므로 resultBounds가 없으면 문서로 본다.
         let src_rect = if mode == "outpaint" { patch } else { result_bounds.unwrap_or(doc_rect) };
         let mut pixels = composite_patch_in(&planes, out_w, out_w, out_h, src_rect, patch, &alpha);
-        if whole_document && !selection_result && mode != "outpaint" && meta["blankCanvas"].as_bool() != Some(true) {
-            keep_changed_only(&mut pixels, &doc, patch);
-        }
         let layer_name = result_layer_name(&meta);
+        let base_name = base_result_name(&layer_name).to_owned();
+        // 재처리(시도 2회 이상 또는 명시 표시)면 표시 없는 옛 중간
+        // 레이어도 같은 바탕 이름으로 정리한다.
+        let replace_legacy = meta["replacePrevious"].as_bool() == Some(true) || meta["attempt"].as_u64().is_some_and(|a| a > 1);
+        let superseded: Vec<_> = doc
+            .walk()
+            .into_iter()
+            .filter(|(_, _, layer)| is_superseded_result(layer, &source_job, &base_name, replace_legacy))
+            .map(|(_, _, layer)| layer.id)
+            .collect();
+        if whole_document && !selection_result && mode != "outpaint" && meta["blankCanvas"].as_bool() != Some(true) {
+            // 교체될 중간 레이어를 뺀 문서와 비교해야 한다. 중간 레이어가
+            // 있는 문서와 비교하면 새 결과에서 중간과 같은 부분(의상 등)이
+            // 투명해지고, 중간을 걷어낸 뒤 원본이 드러난다.
+            let mut base_doc = (*doc).clone();
+            for old_id in &superseded {
+                base_doc.remove(*old_id);
+            }
+            keep_changed_only(&mut pixels, &base_doc, patch);
+        }
         let edit_label = layer_name.clone();
         let outcome = s.edit(&edit_label, |doc, active| {
-            let mut layer = Layer::raster(doc.next_layer_name(&layer_name), PixelFormat::RGBA8);
+            // 같은 지목의 이전 결과 레이어를 먼저 걷어낸다. 새 레이어와
+            // 한 번의 실행 취소 단위로 묶이므로 Ctrl+Z면 이전 상태로 돌아간다.
+            let replaced = superseded.len();
+            for old_id in &superseded {
+                doc.remove(*old_id);
+            }
+            // 이름이 비어 있으면 지시 이름 그대로 쓴다 ("… 1"이 쌓이지 않게).
+            let name_taken = doc.walk().into_iter().any(|(_, _, layer)| layer.name == layer_name);
+            let mut layer = Layer::raster(if name_taken { doc.next_layer_name(&layer_name) } else { layer_name.clone() }, PixelFormat::RGBA8);
+            layer.xmp = Some(result_layer_xmp(&source_job));
             let surface = layer.surface_mut().ok_or_else(|| bad(CMD, "Could not create the result layer"))?;
             surface.write_region(patch, &pixels);
             surface.prune();
@@ -902,7 +988,7 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
                 let (w, h) = (doc.size.width.max(patch.x1.max(0) as u32), doc.size.height.max(patch.y1.max(0) as u32));
                 doc.size = photocraft_geom::Size::new(w, h);
             }
-            Ok(layer_id)
+            Ok((layer_id, replaced))
         })?;
         // 같은 결과를 두 번 가져오지 않게 표시한다.
         let mut meta = meta;
@@ -917,7 +1003,8 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
             let _ = std::fs::write(&inbox_job, serde_json::to_string_pretty(&job).unwrap_or_default());
         }
         return Ok(json!({"imported": 1, "jobId": id, "sourceJobId": source_job,
-                         "layer": outcome.0, "layerName": result_layer_name(&meta),
+                         "layer": outcome.0.0, "replacedLayers": outcome.1,
+                         "layerName": result_layer_name(&meta),
                          "seed": meta["seed"], "attempt": meta["attempt"]}));
     }
     Err(EngineError::Other("가져올 뮤즈 결과가 없어요. 지목 체크 후 뮤즈에게 지시를 넣어 주세요.".into()))
@@ -974,6 +1061,27 @@ mod tests {
         assert_eq!(result_layer_name(&json!({})), "뮤즈 결과");
         let long = result_layer_name(&json!({"instruction": "가".repeat(80)}));
         assert!(long.chars().count() <= 48 && long.ends_with('…'));
+    }
+
+    #[test]
+    fn reprocessing_replaces_the_previous_result_layer() {
+        let mut old = Layer::raster("의상 교체 1", PixelFormat::RGBA8);
+        old.xmp = Some(result_layer_xmp("mark-1"));
+        assert_eq!(layer_source_job(&old).as_deref(), Some("mark-1"));
+        assert!(is_superseded_result(&old, "mark-1", "의상 교체", false));
+        assert!(!is_superseded_result(&old, "mark-2", "의상 교체", false), "다른 지목 결과는 남는다");
+        // 복사본은 사용자가 따로 둔 것이므로 교체 대상이 아니다.
+        let mut copy = old.clone();
+        copy.name = "의상 교체 1 copy".into();
+        assert!(!is_superseded_result(&copy, "mark-1", "의상 교체", false));
+        // 표시 없는 옛 빌드 레이어는 재처리일 때만 같은 바탕 이름으로 정리한다.
+        let legacy = Layer::raster("의상 교체 (2) 1", PixelFormat::RGBA8);
+        assert!(!is_superseded_result(&legacy, "mark-1", "의상 교체", false));
+        assert!(is_superseded_result(&legacy, "mark-1", "의상 교체", true));
+        let legacy_final = Layer::raster("의상 교체 (최종) 1", PixelFormat::RGBA8);
+        assert!(is_superseded_result(&legacy_final, "mark-1", "의상 교체", true));
+        let other = Layer::raster("선글라스 1", PixelFormat::RGBA8);
+        assert!(!is_superseded_result(&other, "mark-1", "의상 교체", true));
     }
 
     #[test]

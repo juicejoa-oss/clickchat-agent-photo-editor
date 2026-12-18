@@ -1256,9 +1256,10 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
         # 가져온 뒤에만 다시 뽑는 흐름이라, 편집기 상태 표시와 맞는다.
         output_id = job_id
         out_dir = exchange / "output" / output_id
+        # 재처리해도 레이어 이름은 그대로다. 편집기가 같은 지목의 이전
+        # 중간 결과 레이어를 새 결과로 교체하므로 이름에 시도 번호를
+        # 붙이면 정리 대상을 찾기 어렵고 레이어만 쌓인다.
         name = layer_name(instruction, label)
-        if attempt > 1:
-            name = f"{name} ({attempt})"
         status = Status(out_dir, output_id,
                         {"sourceJobId": job_id, "attempt": attempt, "seed": seed,
                          "layerName": name, "instruction": instruction,
@@ -1430,6 +1431,7 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                   "mode": mode, "canvas": canvas_geometry,
                   "instruction": instruction, "prompt": prompt,
                   "layerName": name, "seed": seed, "attempt": attempt,
+                  "replacePrevious": attempt > 1,
                   "referenceFile": reference_path.name if reference_path else None,
                   "megapixels": megapixels,
                   "seedvr": bool(getattr(args, "seedvr", False)
