@@ -1,13 +1,17 @@
-//! 위쪽 왼쪽 가로 바: Mark for AI / Text area / Reference / Next file / Comfy settings.
+//! 오른쪽 아이콘 열 안의 에이전트 버튼: Mark for AI / Text area / Ref image /
+//! Next file / Comfy settings.
 //!
-//! 본문 위쪽에 한 줄로 예약된다. 왼쪽 세로 열로 두면 도구 열을 밀어내고
-//! 버튼 글자가 줄바꿈돼, 옵션 바 아래 왼쪽 정렬 가로 바로 둔다.
-//! 팝업 패널은 바 아래로 열린다.
-//! Mark는 평소 흰 바탕 검은 글씨, 지목하면 파란 바탕 "Marked"로 바뀌고,
-//! 다음 파일을 열면 흰색으로 돌아온다. Reference 버튼 아래 패널에 참조이미지
-//! 1개를 끌어다 넣으면 경로를 보관했다가 지목할 때 job에 포함시킨다
-//! (`agent_status::attach_reference`). Next file은 같은 폴더의 다음 이미지를
-//! 열고, 앞 파일 작업은 에이전트가 뒤에서 계속한다.
+//! 별도 바나 열을 만들지 않는다. 도크가 배치한 기존 아이콘 열(Color 패널
+//! 왼쪽, Navigator·History·Brushes 아이콘 열)의 rect를 받아 그 열 안,
+//! 기존 아이콘 아래 빈 공간에 같은 폭으로 세로로 쌓는다
+//! (`panel_docking::show`가 열 rect와 아이콘 높이를 넘긴다). 열이 움직이거나
+//! 숨으면 버튼도 같이 움직이고 숨는다. 좁은 열이라 글자 버튼 대신 아이콘
+//! 버튼 + 영어 툴팁이고, Mark/Text area의 켜짐은 파란 바탕으로 보인다.
+//! Ref image와 Comfy settings 팝업은 열의 왼쪽으로 열린다.
+//! Mark는 지목하면 파란 바탕이 되고 다시 누르면 해제되며, 다음 파일을
+//! 열면 꺼진다. Ref image 패널에 참조이미지를 끌어다 넣으면 지목할 때
+//! job에 포함시킨다 (`agent_status::attach_reference`). Next file은 같은
+//! 폴더의 다음 이미지를 열고, 앞 파일 작업은 에이전트가 뒤에서 계속한다.
 //!
 //! 위쪽 작은 아이콘들의 툴팁도 여기서 그린다: 버튼 rect를 등록해 두면
 //! 매 프레임 포인터 위치로 직접 그려서, 프레임워크 툴팁이 오른쪽 웹뷰
@@ -18,9 +22,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::PhotocraftApp;
-
-/// 가로 바 높이. 버튼 한 줄(32px)에 위아래 여백만 더한다.
-pub const STRIP_HEIGHT: f32 = 48.0;
 
 /// Sampler 드롭다운 항목. ComfyUI KSamplerSelect가 받는 값 중
 /// 이 편집기에서 쓰던 것만 남긴다.
@@ -92,6 +93,9 @@ struct StripState {
     scheduler_list_open: bool,
     /// 열린 팝업 패널 영역. 그 위 스크롤이 캔버스로 새지 않게 막는다.
     panel_rect: Option<egui::Rect>,
+    /// 팝업이 화면 안에 다 들어오게 위치를 잡을 때 쓰는 직전 높이.
+    comfy_panel_height: f32,
+    reference_panel_height: f32,
     /// 등록된 호버 툴팁 (버튼 rect, 문구). 매 프레임 다시 등록된다.
     tips: Vec<(egui::Rect, String)>,
 }
@@ -135,7 +139,7 @@ pub fn show_tips(ctx: &egui::Context) {
         }
         (right - width).max(4.0)
     };
-    let y = rect.bottom() + 4.0;
+    let y = (rect.bottom() + 4.0).min((ctx.content_rect().bottom() - 72.0).max(4.0));
     egui::Area::new(egui::Id::unique("photojanmang-hover-tip")).fixed_pos(egui::pos2(x, y)).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_max_width(width - 16.0);
@@ -307,32 +311,25 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-/// 본문 위쪽에 가로 바를 예약하고 나머지를 `run`에 넘긴다.
-pub fn with_strip<R>(app: &mut PhotocraftApp, ui: &mut egui::Ui, run: impl FnOnce(&mut PhotocraftApp, &mut egui::Ui) -> R) -> R {
-    let full = ui.max_rect();
-    if full.height() < STRIP_HEIGHT + 200.0 {
-        return run(app, ui);
-    }
-    // 팝업 패널 위에서 굴린 휠이 캔버스까지 스크롤하지 않게, 본문을
-    // 그리기 전에 그 프레임의 휠 이벤트를 걷어낸다. 선택 목록은 팝업
-    // 안에 펼쳐 보여 스크롤 자체가 필요 없다.
-    let ctx = ui.ctx().clone();
-    let block_wheel = state(&ctx)
+/// 팝업 패널 위에서 굴린 휠이 캔버스까지 스크롤하지 않게, 본문을
+/// 그리기 전에 그 프레임의 휠 이벤트를 걷어낸다. 선택 목록은 팝업
+/// 안에 펼쳐 보여 스크롤 자체가 필요 없다.
+pub fn block_popup_wheel(ctx: &egui::Context) {
+    let block = state(ctx)
         .lock()
         .map(|st| (st.comfy_open || st.reference_open) && st.panel_rect.is_some_and(|r| ctx.pointer_latest_pos().is_some_and(|pos| r.contains(pos))))
         .unwrap_or(false);
-    if block_wheel {
+    if block {
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. })));
     }
-    let strip = egui::Rect::from_min_max(full.min, egui::pos2(full.right(), full.top() + STRIP_HEIGHT));
-    let body = egui::Rect::from_min_max(egui::pos2(full.left(), full.top() + STRIP_HEIGHT), full.max);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(*ui.layout()));
-    child.set_clip_rect(body);
-    let out = run(app, &mut child);
-    let mut strip_ui = ui.new_child(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    strip_ui.set_clip_rect(strip);
-    show(app, &mut strip_ui, strip);
-    out
+}
+
+/// Next file 단축키(Alt+N). 아이콘 열이 숨은 상태에서도 동작하게
+/// 본문을 그리기 전에 따로 받는다.
+pub fn next_file_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::N)) {
+        open_next_file(app);
+    }
 }
 
 /// 팝업 패널 배경: 바탕과 구분되는 회색.
@@ -340,44 +337,151 @@ fn popup_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::popup(style).fill(egui::Color32::from_rgb(0x4A, 0x4A, 0x52)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x8A, 0x8A, 0x94)))
 }
 
-fn white_button(label: &str, width: f32) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(label).color(egui::Color32::BLACK).strong()).fill(egui::Color32::WHITE).min_size(egui::vec2(width, 32.0))
+/// 팝업 위치: 아이콘 열의 왼쪽으로 열고, 화면 안에 다 들어오게 잡는다.
+/// 오른쪽 패널·웹뷰에 가리지 않는다.
+fn popup_pos(ctx: &egui::Context, column: egui::Rect, width: f32, height: f32, anchor_y: f32) -> egui::Pos2 {
+    let screen = ctx.content_rect();
+    let x = (column.left() - width - 8.0).max(screen.left() + 4.0);
+    let y = anchor_y.clamp(screen.top() + 4.0, (screen.bottom() - height - 4.0).max(screen.top() + 4.0));
+    egui::pos2(x, y)
 }
 
-/// 우리 아이콘: 코랄 C + 흰 커서 (스트립 위쪽 빈 자리).
-fn draw_icon(ui: &egui::Ui, center: egui::Pos2) {
+#[derive(Clone, Copy)]
+enum AgentIcon {
+    Mark,
+    Text,
+    Reference,
+    Next,
+    Comfy,
+}
+
+/// 열 아이콘 하나를 그린다. 기존 패널 아이콘처럼 선 아이콘이고,
+/// Mark만 우리 코랄 C다. 켜진 상태(파란 바탕)에서는 흰색으로 그린다.
+fn draw_agent_icon(ui: &egui::Ui, rect: egui::Rect, icon: AgentIcon, color: egui::Color32, ref_count: usize) {
     let painter = ui.painter();
-    let coral = egui::Color32::from_rgb(0xFF, 0x6B, 0x57);
-    let r = 16.0;
-    // C 모양: 오른쪽이 열린 굵은 호.
-    let points: Vec<egui::Pos2> = (0..=40)
-        .map(|i| {
-            let a = std::f32::consts::FRAC_PI_4 + (i as f32 / 40.0) * std::f32::consts::TAU * 0.75;
-            center + egui::vec2(r * a.cos(), r * a.sin())
-        })
-        .collect();
-    painter.add(egui::Shape::line(points, egui::Stroke::new(7.0, coral)));
-    // 커서 화살표.
-    let tip = center + egui::vec2(6.0, 4.0);
-    let cursor = vec![
-        tip,
-        tip + egui::vec2(0.0, 14.0),
-        tip + egui::vec2(4.0, 10.0),
-        tip + egui::vec2(7.0, 15.0),
-        tip + egui::vec2(9.5, 13.5),
-        tip + egui::vec2(6.5, 8.5),
-        tip + egui::vec2(11.0, 8.5),
-    ];
-    painter.add(egui::Shape::convex_polygon(cursor, egui::Color32::WHITE, egui::Stroke::new(1.0, egui::Color32::BLACK)));
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.6, color);
+    match icon {
+        AgentIcon::Mark => {
+            // C 모양: 오른쪽이 열린 굵은 호 + 커서 화살표.
+            let r = 8.0;
+            let points: Vec<egui::Pos2> = (0..=32)
+                .map(|i| {
+                    let a = std::f32::consts::FRAC_PI_4 + (i as f32 / 32.0) * std::f32::consts::TAU * 0.75;
+                    c + egui::vec2(r * a.cos(), r * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, egui::Stroke::new(3.6, color)));
+            let tip = c + egui::vec2(3.0, 2.0);
+            let cursor = vec![tip, tip + egui::vec2(0.0, 9.0), tip + egui::vec2(2.6, 6.4), tip + egui::vec2(6.8, 6.4)];
+            painter.add(egui::Shape::convex_polygon(cursor, egui::Color32::WHITE, egui::Stroke::new(0.8, egui::Color32::BLACK)));
+        }
+        AgentIcon::Text => {
+            // 글자가 들어갈 자리: 점선 느낌의 상자 + T.
+            let box_rect = egui::Rect::from_center_size(c, egui::vec2(17.0, 13.0));
+            painter.rect_stroke(box_rect, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.text(c, egui::Align2::CENTER_CENTER, "T", egui::FontId::proportional(11.0), color);
+        }
+        AgentIcon::Reference => {
+            let box_rect = egui::Rect::from_center_size(c, egui::vec2(17.0, 14.0));
+            painter.rect_stroke(box_rect, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.circle_stroke(c + egui::vec2(-4.0, -3.0), 2.0, stroke);
+            let base = box_rect.bottom() - 1.0;
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(box_rect.left() + 1.0, base),
+                    egui::pos2(c.x - 1.0, c.y + 1.0),
+                    egui::pos2(c.x + 3.0, base - 3.0),
+                    egui::pos2(box_rect.right() - 1.0, base),
+                ],
+                stroke,
+            ));
+            if ref_count > 0 {
+                let badge = rect.right_top() + egui::vec2(-7.0, 7.0);
+                painter.circle_filled(badge, 6.0, egui::Color32::from_rgb(0x1E, 0x6F, 0xD9));
+                painter.text(badge, egui::Align2::CENTER_CENTER, ref_count.to_string(), egui::FontId::proportional(9.0), egui::Color32::WHITE);
+            }
+        }
+        AgentIcon::Next => {
+            // 다음 파일: 문서 + 오른쪽 화살표.
+            let doc = egui::Rect::from_center_size(c + egui::vec2(-2.0, 0.0), egui::vec2(12.0, 15.0));
+            painter.rect_stroke(doc, 1.0, stroke, egui::StrokeKind::Inside);
+            let y = c.y;
+            painter.add(egui::Shape::line(vec![egui::pos2(c.x + 1.0, y), egui::pos2(c.x + 9.0, y)], stroke));
+            painter.add(egui::Shape::line(vec![egui::pos2(c.x + 5.5, y - 3.5), egui::pos2(c.x + 9.0, y), egui::pos2(c.x + 5.5, y + 3.5)], stroke));
+        }
+        AgentIcon::Comfy => {
+            // 설정 슬라이더 세 줄.
+            for (i, knob) in [-4.0_f32, 3.0, -1.0].iter().enumerate() {
+                let y = c.y - 6.0 + i as f32 * 6.0;
+                painter.add(egui::Shape::line(vec![egui::pos2(c.x - 8.0, y), egui::pos2(c.x + 8.0, y)], stroke));
+                painter.circle_filled(egui::pos2(c.x + knob, y), 2.4, color);
+            }
+        }
+    }
 }
 
-fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
-    let ctx = ui.ctx().clone();
-    ui.painter().rect_filled(strip, 0.0, ui.visuals().panel_fill);
-    ui.painter().hline(strip.x_range(), strip.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
+/// 아이콘 열 폭 그대로의 버튼 하나. 켜짐은 파란 바탕, 팝업이 열린
+/// 상태는 옅은 바탕, 호버는 그보다 옅게 보인다.
+fn icon_button(ui: &mut egui::Ui, width: f32, cell: f32, enabled: bool, active: bool, open: bool) -> egui::Response {
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, cell), sense);
+    let bg = if active {
+        Some(egui::Color32::from_rgb(0x1E, 0x6F, 0xD9))
+    } else if open {
+        Some(egui::Color32::from_rgb(0x3D, 0x4A, 0x5C))
+    } else if enabled && resp.hovered() {
+        Some(egui::Color32::from_rgb(0x3A, 0x3A, 0x40))
+    } else {
+        None
+    };
+    if let Some(bg) = bg {
+        ui.painter().rect_filled(rect.shrink2(egui::vec2(2.0, 1.0)), 4.0, bg);
+    }
+    resp
+}
 
-    let active = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
+/// Text area 켜기/끄기. 켜는 순간 이미 선택해 둔 텍스트 자리가 있으면
+/// 아직 안 집어간 편집 지목에 바로 붙인다 (순서 독립).
+fn toggle_text_area(app: &mut PhotocraftApp, shared: &Arc<Mutex<StripState>>) {
+    let armed = shared
+        .lock()
+        .map(|mut st| {
+            st.speech_armed = !st.speech_armed;
+            st.speech_armed
+        })
+        .unwrap_or(false);
+    let attached = if armed {
+        let (job_id, last_bounds) = shared.lock().map(|st| (st.last_job_id.clone(), st.last_job_bounds)).unwrap_or_default();
+        match (job_id, selection_bounds(app)) {
+            (Some(job_id), Some(text_bounds))
+                if Some(text_bounds) != last_bounds && matches!(crate::agent_status::job_state(&job_id).as_deref(), Some("marked" | "queued")) =>
+            {
+                crate::agent_status::attach_text(&job_id, Some(text_bounds)).is_ok()
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+    app.ui.status = if attached {
+        "Text area attached to the mark. Give the edit and the text together in the chat.".into()
+    } else if armed {
+        "Text area on. Select where the text goes, press Mark, then give the text in the chat.".into()
+    } else {
+        "Text area off.".into()
+    };
+    app.ui.status_error = false;
+}
+
+/// 다섯 버튼을 기존 아이콘 열 안에 그린다. `column`은 도크가 배치한
+/// 열 rect, `icons_bottom`은 기존 아이콘들이 끝나는 y, `cell`은 기존
+/// 아이콘 셀 높이다. 열이 펼쳐진 상태(iconic 아님)에서는 열 아래쪽
+/// 왼쪽에 같은 아이콘 폭으로 쌓아 버튼이 사라지지 않게 한다.
+pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::Rect, icons_bottom: f32, cell: f32, iconic: bool) {
+    let ctx = ui.ctx().clone();
     let shared = state(&ctx);
+    let active = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
     let marked = {
         let Ok(mut st) = shared.lock() else { return };
         if st.marked_doc.is_some() && st.marked_doc != active {
@@ -386,82 +490,79 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
         st.marked_doc.is_some()
     };
     let has_doc = active.is_some();
-    let (ref_count, reference_open, speech_armed) =
-        shared.lock().map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed)).unwrap_or_default();
+    let (ref_count, reference_open, speech_armed, comfy_open) =
+        shared.lock().map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed, st.comfy_open)).unwrap_or_default();
 
-    // 아이콘 + 버튼 한 줄, 왼쪽 정렬. 글자가 줄바꿈되지 않게 버튼마다
-    // 한 줄 너비를 준다 ("Comfy settings"의 s가 내려가던 문제).
-    ui.add_space(8.0);
-    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-    draw_icon(ui, icon_rect.center());
-    ui.add_space(4.0);
-
-    // Mark: 평소 흰색, 지목되면 파란색 "Marked".
-    let (label, fill, ink) = if marked {
-        ("Marked for AI", egui::Color32::from_rgb(0x1E, 0x6F, 0xD9), egui::Color32::WHITE)
-    } else {
-        ("Mark for AI", egui::Color32::WHITE, egui::Color32::BLACK)
-    };
-    let mark_resp = ui.add_enabled(has_doc, egui::Button::new(egui::RichText::new(label).color(ink).strong()).fill(fill).min_size(egui::vec2(104.0, 32.0)));
-    register_tip(&ctx, mark_resp.rect, "Mark the selected area for Muse. Give the instruction in the chat. Click again while Marked to clear.");
-    if mark_resp.clicked() {
-        mark(app, &ctx);
+    let width = if iconic { column.width() } else { 40.0 };
+    let top = if iconic { icons_bottom + 10.0 } else { column.bottom() - cell * 5.0 - 8.0 };
+    let area = egui::Rect::from_min_size(egui::pos2(column.left(), top), egui::vec2(width, cell * 5.0 + 4.0));
+    if !iconic {
+        ui.painter().rect_filled(area, 4.0, ui.visuals().panel_fill);
     }
-    ui.add_space(6.0);
+    // 기존 아이콘들과의 구분선 (아이콘 그룹 사이 구분과 같은 자리).
+    ui.painter().hline((area.left() + 6.0)..=(area.right() - 6.0), top - 5.0, ui.visuals().widgets.noninteractive.bg_stroke);
 
-    // 텍스트 위치: 글자를 넣을 자리·크기 지정이다. 말풍선 그림이 아니다.
-    let (speech_label, speech_fill, speech_ink) = if speech_armed {
-        ("Text area ✓", egui::Color32::from_rgb(0x1E, 0x6F, 0xD9), egui::Color32::WHITE)
-    } else {
-        ("Text area", egui::Color32::WHITE, egui::Color32::BLACK)
-    };
-    let speech_resp = ui.add_enabled(
-        has_doc,
-        egui::Button::new(egui::RichText::new(speech_label).color(speech_ink).strong()).fill(speech_fill).min_size(egui::vec2(92.0, 32.0)),
+    let ink = egui::Color32::from_rgb(0xD8, 0xD8, 0xDE);
+    let dim = egui::Color32::from_rgb(0x6A, 0x6A, 0x72);
+    let mut ref_anchor = area.top();
+    let mut comfy_anchor = area.top();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Center)));
+    child.set_clip_rect(area.intersect(column));
+
+    // Mark: 평소 코랄 C, 지목되면 파란 바탕. 다시 누르면 해제.
+    let mark_resp = icon_button(&mut child, width, cell, has_doc, marked, false);
+    draw_agent_icon(
+        &child,
+        mark_resp.rect,
+        AgentIcon::Mark,
+        if marked {
+            egui::Color32::WHITE
+        } else if has_doc {
+            egui::Color32::from_rgb(0xFF, 0x6B, 0x57)
+        } else {
+            dim
+        },
+        0,
     );
     register_tip(
         &ctx,
-        speech_resp.rect,
-        "Text area: select where the text goes (place and size), turn this on, press Mark, then give the text in the chat. It only marks the place; no speech bubble is drawn unless you ask for one.",
+        mark_resp.rect,
+        "Mark for AI
+Mark the selected area for Muse. Give the instruction in the chat. Click again while Marked to clear.",
     );
-    if speech_resp.clicked() {
-        let armed = shared
-            .lock()
-            .map(|mut st| {
-                st.speech_armed = !st.speech_armed;
-                st.speech_armed
-            })
-            .unwrap_or(false);
-        // 텍스트 자리를 먼저 선택해 둔 채 켜면, 아직 안 집어간 편집
-        // 지목에 그 위치를 바로 붙인다 (순서 독립).
-        let attached = if armed {
-            let (job_id, last_bounds) = shared.lock().map(|st| (st.last_job_id.clone(), st.last_job_bounds)).unwrap_or_default();
-            match (job_id, selection_bounds(app)) {
-                (Some(job_id), Some(text_bounds))
-                    if Some(text_bounds) != last_bounds && matches!(crate::agent_status::job_state(&job_id).as_deref(), Some("marked" | "queued")) =>
-                {
-                    crate::agent_status::attach_text(&job_id, Some(text_bounds)).is_ok()
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
-        app.ui.status = if attached {
-            "Text area attached to the mark. Give the edit and the text together in the chat.".into()
-        } else if armed {
-            "Text area on. Select where the text goes, press Mark, then give the text in the chat.".into()
-        } else {
-            "Text area off.".into()
-        };
-        app.ui.status_error = false;
+    if mark_resp.clicked() {
+        mark(app, &ctx);
     }
-    ui.add_space(6.0);
 
-    // 참조이미지: 누르면 아래로 image1..image4 네 칸 패널이 열린다.
-    let ref_label = if ref_count > 0 { format!("Ref image ✓{ref_count}") } else { "Ref image".into() };
-    let ref_resp = ui.add(white_button(&ref_label, 96.0));
-    register_tip(&ctx, ref_resp.rect, "Reference images image1 to image4. Click to open the panel, then load or drop an image into each slot.");
+    // 텍스트 위치: 글자를 넣을 자리·크기 지정이다. 말풍선 그림이 아니다.
+    let text_resp = icon_button(&mut child, width, cell, has_doc, speech_armed, false);
+    draw_agent_icon(
+        &child,
+        text_resp.rect,
+        AgentIcon::Text,
+        if speech_armed {
+            egui::Color32::WHITE
+        } else if has_doc {
+            ink
+        } else {
+            dim
+        },
+        0,
+    );
+    register_tip(
+        &ctx,
+        text_resp.rect,
+        "Text area\nSelect where the text goes (place and size), turn this on, press Mark, then give the text in the chat. It only marks the place; no speech bubble is drawn unless you ask for one.",
+    );
+    if text_resp.clicked() {
+        toggle_text_area(app, &shared);
+    }
+
+    // 참조이미지: 누르면 열 왼쪽으로 image1..image4 네 칸 패널이 열린다.
+    let ref_resp = icon_button(&mut child, width, cell, true, false, reference_open);
+    draw_agent_icon(&child, ref_resp.rect, AgentIcon::Reference, ink, ref_count);
+    register_tip(&ctx, ref_resp.rect, "Ref image\nReference images image1 to image4. Click to open the panel, then load or drop an image into each slot.");
+    ref_anchor = ref_resp.rect.top();
     if ref_resp.clicked()
         && let Ok(mut st) = shared.lock()
     {
@@ -470,18 +571,18 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
             st.comfy_open = false;
         }
     }
-    ui.add_space(6.0);
 
-    let next_resp = ui.add_enabled(has_doc, white_button("Next file ▸", 96.0));
-    register_tip(&ctx, next_resp.rect, "Open the next image in this folder (Alt+N). The previous job keeps running.");
-    let shortcut = !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::N));
-    if next_resp.clicked() || shortcut {
+    let next_resp = icon_button(&mut child, width, cell, has_doc, false, false);
+    draw_agent_icon(&child, next_resp.rect, AgentIcon::Next, if has_doc { ink } else { dim }, 0);
+    register_tip(&ctx, next_resp.rect, "Next file\nOpen the next image in this folder (Alt+N). The previous job keeps running.");
+    if next_resp.clicked() {
         open_next_file(app);
     }
 
-    ui.add_space(6.0);
-    let comfy_resp = ui.add(white_button("Comfy settings", 116.0));
-    register_tip(&ctx, comfy_resp.rect, "ComfyUI settings: model, LoRA and sampler.");
+    let comfy_resp = icon_button(&mut child, width, cell, true, false, comfy_open);
+    draw_agent_icon(&child, comfy_resp.rect, AgentIcon::Comfy, ink, 0);
+    register_tip(&ctx, comfy_resp.rect, "Comfy settings\nComfyUI settings: model, LoRA and sampler.");
+    comfy_anchor = comfy_resp.rect.top();
     if comfy_resp.clicked() {
         let opening = shared.lock().map(|st| !st.comfy_open).unwrap_or(false);
         if opening {
@@ -494,12 +595,13 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
             }
         }
     }
-    let comfy_open = shared.lock().map(|st| st.comfy_open).unwrap_or(false);
+
+    let (comfy_open, reference_open) = shared.lock().map(|st| (st.comfy_open, st.reference_open)).unwrap_or_default();
     if comfy_open {
-        show_comfy_panel(&ctx, strip);
+        show_comfy_panel(&ctx, column, comfy_anchor);
     }
     if reference_open && !comfy_open {
-        show_reference_panel(app, &ctx, strip);
+        show_reference_panel(app, &ctx, column, ref_anchor);
     } else if let Ok(mut st) = shared.lock() {
         st.reference_rects = [None; 4];
         st.reference_panel_rect = None;
@@ -567,11 +669,12 @@ fn sync_two_step(st: &mut StripState) {
     st.comfy_steps_before = before;
 }
 
-fn show_comfy_panel(ctx: &egui::Context, strip: egui::Rect) {
+fn show_comfy_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
     let shared = state(ctx);
     let width = 300.0;
-    // 가로 바 아래 왼쪽부터 연다.
-    let pos = egui::pos2(strip.left() + 8.0, strip.bottom() + 8.0);
+    // 아이콘 열 왼쪽으로 열고 화면 안에 다 들어오게 잡는다.
+    let height = shared.lock().map(|st| st.comfy_panel_height).unwrap_or(0.0).max(460.0);
+    let pos = popup_pos(ctx, column, width, height, anchor_y);
     let area = egui::Area::new(egui::Id::unique("photojanmang-comfy-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         popup_frame(ui.style()).show(ui, |ui| {
             ui.set_width(width - 16.0);
@@ -696,16 +799,18 @@ fn show_comfy_panel(ctx: &egui::Context, strip: egui::Rect) {
     });
     if let Ok(mut st) = shared.lock() {
         st.panel_rect = Some(area.response.rect);
+        st.comfy_panel_height = area.response.rect.height();
     }
 }
 
-/// 참조 패널: 가로 바 아래로 열리는 image1..image4 네 칸.
+/// 참조 패널: 아이콘 열 왼쪽으로 열리는 image1..image4 네 칸.
 /// 칸을 누르면 파일 선택, 끌어다 놓아도 된다. ✕로 비운다.
-fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, strip: egui::Rect) {
+fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
     let shared = state(ctx);
     let names: Vec<Option<String>> = shared.lock().map(|st| st.references.iter().map(|r| r.as_ref().map(|(n, _)| n.clone())).collect()).unwrap_or_default();
     let width = 320.0;
-    let pos = egui::pos2(strip.left() + 8.0, strip.bottom() + 8.0);
+    let height = shared.lock().map(|st| st.reference_panel_height).unwrap_or(0.0).max(620.0);
+    let pos = popup_pos(ctx, column, width, height, anchor_y);
     let mut load_slot: Option<usize> = None;
     let mut clear_slot: Option<usize> = None;
     let area = egui::Area::new(egui::Id::unique("photojanmang-ref-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
@@ -761,6 +866,8 @@ fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, strip: egu
     });
     if let Ok(mut st) = shared.lock() {
         st.panel_rect = Some(area.response.rect);
+        st.reference_panel_rect = Some(area.response.rect);
+        st.reference_panel_height = area.response.rect.height();
     }
     if let Some(slot) = clear_slot
         && let Ok(mut st) = shared.lock()

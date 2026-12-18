@@ -295,14 +295,15 @@ impl PhotocraftApp {
                     notices::show(app, ui);
                     smart_svg_ui::host(app, &ui.ctx().clone());
                 };
-                // 오른쪽 고정 스트립(Mark/Reference/Next)은 웹뷰 왼쪽에 예약된다.
+                // 에이전트 버튼은 오른쪽 기존 아이콘 열 안에 들어간다
+                // (panel_docking이 열 rect를 넘긴다). 별도 바는 없다.
                 #[cfg(not(target_arch = "wasm32"))]
                 crate::muse_panel::with_body(ui, |ui| {
-                    if home {
-                        run(app, ui);
-                    } else {
-                        crate::agent_strip::with_strip(app, ui, &mut run);
+                    if !home {
+                        crate::agent_strip::block_popup_wheel(ui.ctx());
+                        crate::agent_strip::next_file_shortcut(app, ui.ctx());
                     }
+                    run(app, ui);
                 });
                 #[cfg(target_arch = "wasm32")]
                 run(app, ui);

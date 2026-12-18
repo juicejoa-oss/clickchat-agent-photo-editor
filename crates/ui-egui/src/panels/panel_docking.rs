@@ -397,6 +397,11 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, panels_hidden: bo
         app.ui.flyout = None;
     }
     let flyout = app.ui.flyout.clone();
+    // PhotoJanMang 에이전트 버튼이 들어갈 기존 아이콘 열 (Navigator·History·
+    // Brushes 열): 첫 패널 이름으로 도크 출력의 열 rect와 맞추고, 기존
+    // 아이콘 높이 아래에 버튼을 쌓는다. 열 폭은 그대로 둔다.
+    #[cfg(not(target_arch = "wasm32"))]
+    let agent_column = if panels_hidden { None } else { agent_icon_column(app.ui.docking.layout(), &ctx) };
     let specs = dock_specs(app);
     let keeps_toolbar = Arc::clone(&app.dock_model.keeps_toolbar);
     let layout = workspace.layout();
@@ -435,7 +440,7 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, panels_hidden: bo
     };
     #[cfg(test)]
     probe::record_windows(&ctx, app.ui.docking.layout(), &output.windows);
-    let DockAreaOutput { actions, requested, events, error, edit, window_files, .. } = output;
+    let DockAreaOutput { actions, requested, events, error, edit, window_files, columns, .. } = output;
     if let Some(error) = error {
         app.ui.status = format!("{}: {}", tl!("Invalid panel layout"), error.error);
     }
@@ -467,6 +472,42 @@ pub(crate) fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, panels_hidden: bo
         let files = window_files.into_iter().flat_map(|dropped| dropped.files).collect();
         app.open_dropped(&ctx, files, crate::file_open::DropTo::Window);
     }
+    // 에이전트 버튼 다섯 개를 기존 아이콘 열 안, 기존 아이콘 아래 빈
+    // 공간에 그린다. 열이 숨었거나 없으면 그리지 않는다 (아이콘과 같다).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((first_panel, iconic, icons_height, cell)) = agent_column
+        && let Some((_, rect)) = columns.iter().find(|(panel, _)| panel == &first_panel)
+    {
+        crate::agent_strip::show_in_column(app, ui, *rect, rect.top() + icons_height, cell, iconic);
+    }
+}
+
+/// 에이전트 버튼이 들어갈 열: Navigator·History·Brushes 그룹을 담은
+/// 도크 열. (첫 패널 이름, iconic 여부, 상단 바+기존 아이콘 높이,
+/// 아이콘 셀 높이)를 돌려준다. iconic 열을 먼저 고른다.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_icon_column(layout: &Layout<String>, ctx: &egui::Context) -> Option<(String, bool, f32, f32)> {
+    use craft::ui::docking::IconicSizes;
+    const AGENT_COLUMN_PANELS: [&str; 8] = ["navigator", "histogram", "info", "history", "actions", "layerComps", "brushes", "brushSettings"];
+    fn collect<'a>(node: &'a Node<String>, out: &mut Vec<&'a craft::behavior::dock::Column<String>>) {
+        match node {
+            Node::Dock { columns, .. } => out.extend(columns.iter()),
+            Node::Split { first, second, .. } => {
+                collect(first, out);
+                collect(second, out);
+            }
+            _ => {}
+        }
+    }
+    let mut columns = Vec::new();
+    if let Some(root) = &layout.root {
+        collect(root, &mut columns);
+    }
+    let column =
+        columns.iter().filter(|column| column.panels().any(|panel| AGENT_COLUMN_PANELS.contains(&panel.as_str()))).max_by_key(|column| column.iconic)?;
+    let first_panel = column.groups.first()?.panels.first()?.clone();
+    let sizes = IconicSizes::of(ctx);
+    Some((first_panel, column.iconic, DockSizes::of(ctx).bar + sizes.icons_height(column), sizes.cell))
 }
 
 /// The actions that give the end dock the total width `total`, its columns scaled within their bounds. Empty when
