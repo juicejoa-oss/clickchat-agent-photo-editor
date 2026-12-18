@@ -1,7 +1,8 @@
-//! 왼쪽 고정 스트립: Mark for AI / Text area / Reference / Next file.
+//! 위쪽 왼쪽 가로 바: Mark for AI / Text area / Reference / Next file / Comfy settings.
 //!
-//! 본문 왼쪽에 항상 같은 자리로 예약된다. 팝업 패널은 스트립 오른쪽
-//! (캔버스 쪽, 커서가 있는 쪽)으로 열린다.
+//! 본문 위쪽에 한 줄로 예약된다. 왼쪽 세로 열로 두면 도구 열을 밀어내고
+//! 버튼 글자가 줄바꿈돼, 옵션 바 아래 왼쪽 정렬 가로 바로 둔다.
+//! 팝업 패널은 바 아래로 열린다.
 //! Mark는 평소 흰 바탕 검은 글씨, 지목하면 파란 바탕 "Marked"로 바뀌고,
 //! 다음 파일을 열면 흰색으로 돌아온다. Reference 버튼 아래 패널에 참조이미지
 //! 1개를 끌어다 넣으면 경로를 보관했다가 지목할 때 job에 포함시킨다
@@ -18,9 +19,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::PhotocraftApp;
 
-/// 스트립 너비. "Mark / for AI" 두 줄 버튼(52px)에 좌우 여백만 더한
-/// 최소 너비다. 도구 열 바로 왼쪽에 붙는 한 열이라 빈 공간을 남기지 않는다.
-pub const STRIP_WIDTH: f32 = 64.0;
+/// 가로 바 높이. 버튼 한 줄(32px)에 위아래 여백만 더한다.
+pub const STRIP_HEIGHT: f32 = 48.0;
 
 /// Sampler 드롭다운 항목. ComfyUI KSamplerSelect가 받는 값 중
 /// 이 편집기에서 쓰던 것만 남긴다.
@@ -29,11 +29,17 @@ const SAMPLERS: [&str; 3] = ["euler", "dpmpp_2m", "uni_pc"];
 /// Scheduler 드롭다운 항목. "default"는 워크플로 기본 스케줄
 /// (Ideogram4Scheduler / MiniMax ManualSigmas)이고, 나머지는
 /// ComfyUI BasicScheduler의 scheduler 값 전부다.
-const SCHEDULERS: [&str; 10] =
-    ["default", "simple", "sgm_uniform", "karras", "exponential", "ddim_uniform", "beta", "normal", "linear_quadratic", "kl_optimal"];
+// "simple"은 기본값과 같은 이름이라 따로 두지 않는다. 저장된 "simple"은
+// 읽을 때 "default"로 접는다.
+const SCHEDULERS: [&str; 9] = ["default", "sgm_uniform", "karras", "exponential", "ddim_uniform", "beta", "normal", "linear_quadratic", "kl_optimal"];
 
 fn scheduler_label(name: &str) -> &str {
-    if name == "default" { "Default (workflow)" } else { name }
+    if name == "default" { "simple (default)" } else { name }
+}
+
+/// 모델별 기본 Steps. Ideogram 12, MiniMax 6.
+fn model_default_steps(model: &str) -> u32 {
+    if model == "minimax" { 6 } else { 12 }
 }
 
 /// 2스텝 LoRA를 켜면 Steps를 2로 옮기고 켜기 전 값을 보관한다.
@@ -82,6 +88,10 @@ struct StripState {
     /// 2스텝 LoRA를 켜기 전 Steps. 끄면 이 값으로 돌아간다.
     comfy_steps_before: Option<u32>,
     lora_list_open: bool,
+    sampler_list_open: bool,
+    scheduler_list_open: bool,
+    /// 열린 팝업 패널 영역. 그 위 스크롤이 캔버스로 새지 않게 막는다.
+    panel_rect: Option<egui::Rect>,
     /// 등록된 호버 툴팁 (버튼 rect, 문구). 매 프레임 다시 등록된다.
     tips: Vec<(egui::Rect, String)>,
 }
@@ -297,18 +307,29 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
-/// 본문 왼쪽에 스트립을 예약하고 나머지를 `run`에 넘긴다.
+/// 본문 위쪽에 가로 바를 예약하고 나머지를 `run`에 넘긴다.
 pub fn with_strip<R>(app: &mut PhotocraftApp, ui: &mut egui::Ui, run: impl FnOnce(&mut PhotocraftApp, &mut egui::Ui) -> R) -> R {
     let full = ui.max_rect();
-    if full.width() < STRIP_WIDTH + 200.0 {
+    if full.height() < STRIP_HEIGHT + 200.0 {
         return run(app, ui);
     }
-    let strip = egui::Rect::from_min_max(full.min, egui::pos2(full.left() + STRIP_WIDTH, full.bottom()));
-    let body = egui::Rect::from_min_max(egui::pos2(full.left() + STRIP_WIDTH, full.top()), full.max);
+    // 팝업 패널 위에서 굴린 휠이 캔버스까지 스크롤하지 않게, 본문을
+    // 그리기 전에 그 프레임의 휠 이벤트를 걷어낸다. 선택 목록은 팝업
+    // 안에 펼쳐 보여 스크롤 자체가 필요 없다.
+    let ctx = ui.ctx().clone();
+    let block_wheel = state(&ctx)
+        .lock()
+        .map(|st| (st.comfy_open || st.reference_open) && st.panel_rect.is_some_and(|r| ctx.pointer_latest_pos().is_some_and(|pos| r.contains(pos))))
+        .unwrap_or(false);
+    if block_wheel {
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. })));
+    }
+    let strip = egui::Rect::from_min_max(full.min, egui::pos2(full.right(), full.top() + STRIP_HEIGHT));
+    let body = egui::Rect::from_min_max(egui::pos2(full.left(), full.top() + STRIP_HEIGHT), full.max);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(*ui.layout()));
     child.set_clip_rect(body);
     let out = run(app, &mut child);
-    let mut strip_ui = ui.new_child(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::top_down(egui::Align::Center)));
+    let mut strip_ui = ui.new_child(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::left_to_right(egui::Align::Center)));
     strip_ui.set_clip_rect(strip);
     show(app, &mut strip_ui, strip);
     out
@@ -319,10 +340,8 @@ fn popup_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::popup(style).fill(egui::Color32::from_rgb(0x4A, 0x4A, 0x52)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(0x8A, 0x8A, 0x94)))
 }
 
-fn white_button(label: &str, height: f32) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(label).color(egui::Color32::BLACK).strong())
-        .fill(egui::Color32::WHITE)
-        .min_size(egui::vec2(STRIP_WIDTH - 12.0, height))
+fn white_button(label: &str, width: f32) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(label).color(egui::Color32::BLACK).strong()).fill(egui::Color32::WHITE).min_size(egui::vec2(width, 32.0))
 }
 
 /// 우리 아이콘: 코랄 C + 흰 커서 (스트립 위쪽 빈 자리).
@@ -355,7 +374,7 @@ fn draw_icon(ui: &egui::Ui, center: egui::Pos2) {
 fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
     let ctx = ui.ctx().clone();
     ui.painter().rect_filled(strip, 0.0, ui.visuals().panel_fill);
-    ui.painter().vline(strip.right(), strip.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
+    ui.painter().hline(strip.x_range(), strip.bottom(), ui.visuals().widgets.noninteractive.bg_stroke);
 
     let active = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
     let shared = state(&ctx);
@@ -370,21 +389,20 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
     let (ref_count, reference_open, speech_armed) =
         shared.lock().map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed)).unwrap_or_default();
 
-    // 아이콘 + 버튼을 옵션 바 바로 아래, 도구 열과 같은 위쪽부터 정렬한다.
-    // 빈 열 가운데 떠 있지 않게 도구 영역에 붙은 한 열로 둔다.
+    // 아이콘 + 버튼 한 줄, 왼쪽 정렬. 글자가 줄바꿈되지 않게 버튼마다
+    // 한 줄 너비를 준다 ("Comfy settings"의 s가 내려가던 문제).
     ui.add_space(8.0);
-    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(STRIP_WIDTH - 12.0, 48.0), egui::Sense::hover());
+    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
     draw_icon(ui, icon_rect.center());
-    ui.add_space(8.0);
+    ui.add_space(4.0);
 
     // Mark: 평소 흰색, 지목되면 파란색 "Marked".
     let (label, fill, ink) = if marked {
-        ("Marked\nfor AI", egui::Color32::from_rgb(0x1E, 0x6F, 0xD9), egui::Color32::WHITE)
+        ("Marked for AI", egui::Color32::from_rgb(0x1E, 0x6F, 0xD9), egui::Color32::WHITE)
     } else {
-        ("Mark\nfor AI", egui::Color32::WHITE, egui::Color32::BLACK)
+        ("Mark for AI", egui::Color32::WHITE, egui::Color32::BLACK)
     };
-    let mark_resp =
-        ui.add_enabled(has_doc, egui::Button::new(egui::RichText::new(label).color(ink).strong()).fill(fill).min_size(egui::vec2(STRIP_WIDTH - 12.0, 44.0)));
+    let mark_resp = ui.add_enabled(has_doc, egui::Button::new(egui::RichText::new(label).color(ink).strong()).fill(fill).min_size(egui::vec2(104.0, 32.0)));
     register_tip(&ctx, mark_resp.rect, "Mark the selected area for Muse. Give the instruction in the chat. Click again while Marked to clear.");
     if mark_resp.clicked() {
         mark(app, &ctx);
@@ -393,13 +411,13 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
 
     // 텍스트 위치: 글자를 넣을 자리·크기 지정이다. 말풍선 그림이 아니다.
     let (speech_label, speech_fill, speech_ink) = if speech_armed {
-        ("Text\narea ✓", egui::Color32::from_rgb(0x1E, 0x6F, 0xD9), egui::Color32::WHITE)
+        ("Text area ✓", egui::Color32::from_rgb(0x1E, 0x6F, 0xD9), egui::Color32::WHITE)
     } else {
-        ("Text\narea", egui::Color32::WHITE, egui::Color32::BLACK)
+        ("Text area", egui::Color32::WHITE, egui::Color32::BLACK)
     };
     let speech_resp = ui.add_enabled(
         has_doc,
-        egui::Button::new(egui::RichText::new(speech_label).color(speech_ink).strong()).fill(speech_fill).min_size(egui::vec2(STRIP_WIDTH - 12.0, 40.0)),
+        egui::Button::new(egui::RichText::new(speech_label).color(speech_ink).strong()).fill(speech_fill).min_size(egui::vec2(92.0, 32.0)),
     );
     register_tip(
         &ctx,
@@ -440,9 +458,9 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
     }
     ui.add_space(6.0);
 
-    // 참조이미지: 누르면 오른쪽으로 image1..image4 네 칸 패널이 열린다.
-    let ref_label = if ref_count > 0 { format!("Ref ✓{ref_count}\nimage") } else { "Ref\nimage".into() };
-    let ref_resp = ui.add(white_button(&ref_label, 40.0));
+    // 참조이미지: 누르면 아래로 image1..image4 네 칸 패널이 열린다.
+    let ref_label = if ref_count > 0 { format!("Ref image ✓{ref_count}") } else { "Ref image".into() };
+    let ref_resp = ui.add(white_button(&ref_label, 96.0));
     register_tip(&ctx, ref_resp.rect, "Reference images image1 to image4. Click to open the panel, then load or drop an image into each slot.");
     if ref_resp.clicked()
         && let Ok(mut st) = shared.lock()
@@ -454,7 +472,7 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
     }
     ui.add_space(6.0);
 
-    let next_resp = ui.add_enabled(has_doc, white_button("Next\nfile ▸", 40.0));
+    let next_resp = ui.add_enabled(has_doc, white_button("Next file ▸", 96.0));
     register_tip(&ctx, next_resp.rect, "Open the next image in this folder (Alt+N). The previous job keeps running.");
     let shortcut = !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::N));
     if next_resp.clicked() || shortcut {
@@ -462,7 +480,7 @@ fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui, strip: egui::Rect) {
     }
 
     ui.add_space(6.0);
-    let comfy_resp = ui.add(white_button("Comfy\nsettings", 40.0));
+    let comfy_resp = ui.add(white_button("Comfy settings", 116.0));
     register_tip(&ctx, comfy_resp.rect, "ComfyUI settings: model, LoRA and sampler.");
     if comfy_resp.clicked() {
         let opening = shared.lock().map(|st| !st.comfy_open).unwrap_or(false);
@@ -516,10 +534,12 @@ fn load_comfy_state(shared: &Arc<Mutex<StripState>>) {
     {
         st.comfy_sampler = sampler.to_owned();
     }
-    if let Some(scheduler) = value.get("scheduler").and_then(serde_json::Value::as_str)
-        && SCHEDULERS.contains(&scheduler)
-    {
-        st.comfy_scheduler = scheduler.to_owned();
+    if let Some(scheduler) = value.get("scheduler").and_then(serde_json::Value::as_str) {
+        // 옛 저장값 "simple"은 기본값과 같아 "default"로 접는다.
+        let scheduler = if scheduler == "simple" { "default" } else { scheduler };
+        if SCHEDULERS.contains(&scheduler) {
+            st.comfy_scheduler = scheduler.to_owned();
+        }
     }
     if let Some(steps) = value.get("steps").and_then(serde_json::Value::as_u64) {
         st.comfy_steps = (steps as u32).clamp(2, 30);
@@ -527,7 +547,7 @@ fn load_comfy_state(shared: &Arc<Mutex<StripState>>) {
     st.comfy_steps_before = value.get("stepsBeforeTwoStep").and_then(serde_json::Value::as_u64).map(|v| (v as u32).clamp(2, 30));
     let active = two_step_active(&st);
     if active && st.comfy_steps == 2 && st.comfy_steps_before.is_none() {
-        st.comfy_steps_before = Some(12);
+        st.comfy_steps_before = Some(model_default_steps(&st.comfy_model));
     }
     let (mut steps, mut before) = (st.comfy_steps, st.comfy_steps_before);
     apply_two_step(&mut steps, &mut before, active);
@@ -550,9 +570,9 @@ fn sync_two_step(st: &mut StripState) {
 fn show_comfy_panel(ctx: &egui::Context, strip: egui::Rect) {
     let shared = state(ctx);
     let width = 300.0;
-    // 버튼 열 오른쪽, 옵션 바 아래 위쪽부터 연다.
-    let pos = egui::pos2(strip.right() + 8.0, strip.top() + 8.0);
-    egui::Area::new(egui::Id::unique("photojanmang-comfy-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+    // 가로 바 아래 왼쪽부터 연다.
+    let pos = egui::pos2(strip.left() + 8.0, strip.bottom() + 8.0);
+    let area = egui::Area::new(egui::Id::unique("photojanmang-comfy-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         popup_frame(ui.style()).show(ui, |ui| {
             ui.set_width(width - 16.0);
             ui.label(egui::RichText::new("ComfyUI settings").strong());
@@ -564,7 +584,14 @@ fn show_comfy_panel(ctx: &egui::Context, strip: egui::Rect) {
                     ui.selectable_value(&mut st.comfy_model, "minimax".to_owned(), "MiniMax");
                 });
                 if st.comfy_model != model_before {
-                    // 모델을 바꾸면 그 모델의 LoRA 목록과 2스텝 상태가 따라간다.
+                    // 모델을 바꾸면 그 모델 기본값으로 간다: Steps
+                    // (Ideogram 12 / MiniMax 6), Sampler euler,
+                    // Scheduler simple (default). 2스텝 LoRA가 켜져
+                    // 있으면 Steps는 2, 끄면 모델 기본값으로 돌아간다.
+                    st.comfy_sampler = "euler".into();
+                    st.comfy_scheduler = "default".into();
+                    st.comfy_steps = model_default_steps(&st.comfy_model);
+                    st.comfy_steps_before = None;
                     sync_two_step(&mut st);
                 }
 
@@ -600,21 +627,38 @@ fn show_comfy_panel(ctx: &egui::Context, strip: egui::Rect) {
                     });
                 }
 
+                // Sampler·Scheduler도 팝업 드롭다운 대신 패널 안에 펼쳐
+                // 고른다. 드롭다운 스크롤이 캔버스까지 같이 스크롤됐다.
                 ui.label("Sampler");
-                egui::ComboBox::from_id_salt("photojanmang-sampler").selected_text(st.comfy_sampler.clone()).width(width - 32.0).show_ui(ui, |ui| {
-                    for name in SAMPLERS {
-                        ui.selectable_value(&mut st.comfy_sampler, name.to_owned(), name);
-                    }
-                });
-                ui.label("Scheduler");
-                egui::ComboBox::from_id_salt("photojanmang-scheduler")
-                    .selected_text(scheduler_label(&st.comfy_scheduler).to_owned())
-                    .width(width - 32.0)
-                    .show_ui(ui, |ui| {
-                        for name in SCHEDULERS {
-                            ui.selectable_value(&mut st.comfy_scheduler, name.to_owned(), scheduler_label(name));
+                if ui.add_sized([width - 32.0, 24.0], egui::Button::new(format!("{}  ▼", st.comfy_sampler))).clicked() {
+                    st.sampler_list_open = !st.sampler_list_open;
+                    st.scheduler_list_open = false;
+                }
+                if st.sampler_list_open {
+                    ui.indent("photojanmang-sampler-list", |ui| {
+                        for name in SAMPLERS {
+                            if ui.selectable_label(st.comfy_sampler == name, name).clicked() {
+                                st.comfy_sampler = name.to_owned();
+                                st.sampler_list_open = false;
+                            }
                         }
                     });
+                }
+                ui.label("Scheduler");
+                if ui.add_sized([width - 32.0, 24.0], egui::Button::new(format!("{}  ▼", scheduler_label(&st.comfy_scheduler)))).clicked() {
+                    st.scheduler_list_open = !st.scheduler_list_open;
+                    st.sampler_list_open = false;
+                }
+                if st.scheduler_list_open {
+                    ui.indent("photojanmang-scheduler-list", |ui| {
+                        for name in SCHEDULERS {
+                            if ui.selectable_label(st.comfy_scheduler == name, scheduler_label(name)).clicked() {
+                                st.comfy_scheduler = name.to_owned();
+                                st.scheduler_list_open = false;
+                            }
+                        }
+                    });
+                }
                 ui.add(egui::Slider::new(&mut st.comfy_steps, 2..=30).text("Steps"));
                 if two_step_active(&st) {
                     ui.label(egui::RichText::new("2-step LoRA on: Steps is 2. Turn it off to go back.").weak().small());
@@ -644,22 +688,27 @@ fn show_comfy_panel(ctx: &egui::Context, strip: egui::Rect) {
                     let _ = crate::agent_status::save_comfy_settings(&value);
                     st.comfy_open = false;
                     st.lora_list_open = false;
+                    st.sampler_list_open = false;
+                    st.scheduler_list_open = false;
                 }
             }
         });
     });
+    if let Ok(mut st) = shared.lock() {
+        st.panel_rect = Some(area.response.rect);
+    }
 }
 
-/// 참조 패널: 스트립 오른쪽으로 열리는 image1..image4 네 칸.
+/// 참조 패널: 가로 바 아래로 열리는 image1..image4 네 칸.
 /// 칸을 누르면 파일 선택, 끌어다 놓아도 된다. ✕로 비운다.
 fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, strip: egui::Rect) {
     let shared = state(ctx);
     let names: Vec<Option<String>> = shared.lock().map(|st| st.references.iter().map(|r| r.as_ref().map(|(n, _)| n.clone())).collect()).unwrap_or_default();
     let width = 320.0;
-    let pos = egui::pos2(strip.right() + 8.0, strip.top() + 8.0);
+    let pos = egui::pos2(strip.left() + 8.0, strip.bottom() + 8.0);
     let mut load_slot: Option<usize> = None;
     let mut clear_slot: Option<usize> = None;
-    egui::Area::new(egui::Id::unique("photojanmang-ref-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+    let area = egui::Area::new(egui::Id::unique("photojanmang-ref-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         popup_frame(ui.style()).show(ui, |ui| {
             ui.set_width(width - 16.0);
             ui.label(egui::RichText::new("Reference images").strong());
@@ -710,6 +759,9 @@ fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, strip: egu
             }
         });
     });
+    if let Ok(mut st) = shared.lock() {
+        st.panel_rect = Some(area.response.rect);
+    }
     if let Some(slot) = clear_slot
         && let Ok(mut st) = shared.lock()
     {
@@ -746,6 +798,14 @@ mod tests {
         steps = 3;
         apply_two_step(&mut steps, &mut before, false);
         assert_eq!((steps, before), (3, None));
+    }
+
+    #[test]
+    fn model_defaults_and_scheduler_label() {
+        assert_eq!(model_default_steps("ideogram"), 12);
+        assert_eq!(model_default_steps("minimax"), 6);
+        assert_eq!(scheduler_label("default"), "simple (default)");
+        assert!(!SCHEDULERS.contains(&"simple"));
     }
 
     #[test]
