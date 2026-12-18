@@ -95,6 +95,17 @@ pub(super) fn take(ui: &mut egui::Ui, rect: Rect) -> Option<OsFiles> {
 /// pass's.
 pub(super) fn open(app: &mut PhotocraftApp, ctx: &egui::Context, files: OsFiles) {
     let at = app.cursor_pos(ctx);
+    // 참조 패널 위에 떨어진 파일(또는 egui 쪽에서 이미 참조로 받은 같은
+    // 드롭의 두 번째 배달)은 새 편집창으로 열지 않고 참조로 받는다.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let paths: Vec<std::path::PathBuf> = files.files.iter().filter_map(|f| f.path.clone()).collect();
+        if crate::agent_strip::take_reference_drop(ctx, at, &paths) {
+            app.ui.status = "Reference image attached to the next mark.".into();
+            app.ui.status_error = false;
+            return;
+        }
+    }
     let mut to = app.drop_to(ctx, at);
     // The files go to the document the canvas shows there, which the drop activates, as a press does: on a pane of
     // Window › Arrange's n-up or Tile arrangement that pane's document; on the single canvas while the active document

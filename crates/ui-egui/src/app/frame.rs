@@ -162,20 +162,14 @@ impl PhotocraftApp {
         {
             let files = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
             // 참조이미지 칸에 떨어진 파일은 문서로 열지 않고 참조로 받는다.
+            // 그 밖의 드롭은 여기서 열지 않는다: 같은 드롭이 런타임
+            // OsFiles 타깃(탭 스트립·창 전체 타깃)으로도 배달돼, 양쪽에서
+            // 열면 새 편집창이 하나 더 뜬다. 참조로 받은 드롭은
+            // take_reference_drop이 기록해 두어 런타임 쪽 배달도 걸러진다.
             let reference_paths: Vec<std::path::PathBuf> = files.iter().map(|file| file.path().to_path_buf()).collect();
             if !files.is_empty() && crate::agent_strip::take_reference_drop(&ctx, ctx.pointer_latest_pos(), &reference_paths) {
                 self.ui.status = "Reference image attached to the next mark.".into();
                 self.ui.status_error = false;
-            } else if !files.is_empty() {
-                let files = files
-                    .into_iter()
-                    .map(|file| {
-                        let mut dropped = craft::ui::runtime::drag::OsFile::default();
-                        dropped.path = Some(file.path().to_path_buf());
-                        dropped
-                    })
-                    .collect();
-                self.open_dropped(&ctx, files, crate::file_open::DropTo::Window);
             }
         }
         // A real UI pass, not a hidden `run_logic` tick, which leaves these input values stale:

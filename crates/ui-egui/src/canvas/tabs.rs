@@ -102,6 +102,15 @@ pub(super) fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, out: DocumentT
                 }
             }
             DocumentTabsEvent::FilesDropped { files, before, .. } => {
+                // egui 쪽에서 이미 참조이미지로 받은 같은 드롭의 두 번째
+                // 배달이면 새 편집창으로 열지 않는다.
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let paths: Vec<std::path::PathBuf> = files.iter().filter_map(|f| f.path.clone()).collect();
+                    if crate::agent_strip::take_reference_drop(ctx, ctx.pointer_latest_pos(), &paths) {
+                        continue;
+                    }
+                }
                 // The files open before the tab they were dropped in front of, or after every document.
                 let slot = match before {
                     Some(DocTab::Doc(id)) => document_index(app, id),

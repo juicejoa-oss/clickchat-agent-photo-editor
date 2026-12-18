@@ -38,6 +38,12 @@ fn scheduler_label(name: &str) -> &str {
     if name == "default" { "simple (default)" } else { name }
 }
 
+/// Sampler 표시 이름. 기본값 euler에도 (default)를 붙여, 목록에서
+/// 무엇으로 돌아가는지 보이게 한다 (저장값은 "euler" 그대로다).
+fn sampler_label(name: &str) -> &str {
+    if name == "euler" { "euler (default)" } else { name }
+}
+
 /// 모델별 기본 Steps. Ideogram 12, MiniMax 6.
 fn model_default_steps(model: &str) -> u32 {
     if model == "minimax" { 6 } else { 12 }
@@ -68,6 +74,13 @@ struct StripState {
     marked_doc: Option<(u64, Option<String>)>,
     /// 참조이미지 슬롯 4개 (image1..image4): (파일 이름, 바이트).
     references: [Option<(String, Vec<u8>)>; 4],
+    /// 슬롯별 작은 미리보기 텍스처 캐시 (내용 키, 텍스처). 디코딩에
+    /// 실패한 이미지는 None으로 캐시해 매 프레임 다시 시도하지 않는다.
+    reference_thumbs: [Option<(u64, Option<egui::TextureHandle>)>; 4],
+    /// 마지막으로 참조로 받은 드롭 (경로들, 시각). 같은 드롭이 egui
+    /// dropped_files와 런타임 OsFiles 타깃으로 두 번 배달되므로,
+    /// 두 번째 배달은 문서로 열지 않고 여기서 걸러낸다.
+    last_reference_drop: Option<(Vec<PathBuf>, std::time::Instant)>,
     reference_open: bool,
     /// 참조 패널 슬롯들의 드롭 영역 (프레임 시작 시 드롭 가로채기가 쓴다).
     reference_rects: [Option<egui::Rect>; 4],
@@ -154,10 +167,16 @@ pub fn show_tips(ctx: &egui::Context) {
 pub fn take_reference_drop(ctx: &egui::Context, pos: Option<egui::Pos2>, paths: &[PathBuf]) -> bool {
     let shared = state(ctx);
     let Ok(mut st) = shared.lock() else { return false };
-    if !st.reference_open {
+    if paths.is_empty() {
         return false;
     }
-    if paths.is_empty() {
+    // 같은 드롭의 두 번째 배달(런타임 OsFiles 타깃이 다음 프레임에
+    // 다시 준다)은 이미 참조로 받았으니 문서로 열지 않는다. 포인터가
+    // 그 사이 패널 밖으로 움직였어도 마찬가지다.
+    if st.last_reference_drop.as_ref().is_some_and(|(last, at)| last.as_slice() == paths && at.elapsed() < std::time::Duration::from_millis(750)) {
+        return true;
+    }
+    if !st.reference_open {
         return false;
     }
     // 드롭 프레임에는 포인터 위치가 비어 있거나 마지막 호버 위치와
@@ -181,9 +200,12 @@ pub fn take_reference_drop(ctx: &egui::Context, pos: Option<egui::Pos2>, paths: 
         st.references[slot] = Some((name, bytes));
         filled = true;
     }
-    if filled && let Some(job_id) = st.last_job_id.clone() {
-        let refs = st.references.clone();
-        let _ = crate::agent_status::attach_references(&job_id, &refs);
+    if filled {
+        st.last_reference_drop = Some((paths.to_vec(), std::time::Instant::now()));
+        if let Some(job_id) = st.last_job_id.clone() {
+            let refs = st.references.clone();
+            let _ = crate::agent_status::attach_references(&job_id, &refs);
+        }
     }
     filled
 }
@@ -494,8 +516,10 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
         shared.lock().map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed, st.comfy_open)).unwrap_or_default();
 
     let width = if iconic { column.width() } else { 40.0 };
-    let top = if iconic { icons_bottom + 10.0 } else { column.bottom() - cell * 5.0 - 8.0 };
-    let area = egui::Rect::from_min_size(egui::pos2(column.left(), top), egui::vec2(width, cell * 5.0 + 4.0));
+    // 다섯 셀 높이를 열 안에 다 넣는다. 열 아래로 넘치면 위로 당겨,
+    // 마지막 Comfy settings 아이콘 밑이 잘리지 않게 한다.
+    let top = if iconic { icons_bottom + 10.0 } else { column.bottom() - cell * 5.0 - 8.0 }.min(column.bottom() - cell * 5.0).max(column.top());
+    let area = egui::Rect::from_min_size(egui::pos2(column.left(), top), egui::vec2(width, cell * 5.0));
     if !iconic {
         ui.painter().rect_filled(area, 4.0, ui.visuals().panel_fill);
     }
@@ -507,6 +531,9 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
     let mut ref_anchor = area.top();
     let mut comfy_anchor = area.top();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Center)));
+    // 버튼 사이 간격이 있으면 다섯 셀이 영역을 넘쳐 마지막 아이콘
+    // (Comfy settings) 밑이 클립에 잘린다. 기존 아이콘 열처럼 붙인다.
+    child.spacing_mut().item_spacing = egui::Vec2::ZERO;
     child.set_clip_rect(area.intersect(column));
 
     // Mark: 평소 코랄 C, 지목되면 파란 바탕. 다시 누르면 해제.
@@ -733,14 +760,14 @@ fn show_comfy_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
                 // Sampler·Scheduler도 팝업 드롭다운 대신 패널 안에 펼쳐
                 // 고른다. 드롭다운 스크롤이 캔버스까지 같이 스크롤됐다.
                 ui.label("Sampler");
-                if ui.add_sized([width - 32.0, 24.0], egui::Button::new(format!("{}  ▼", st.comfy_sampler))).clicked() {
+                if ui.add_sized([width - 32.0, 24.0], egui::Button::new(format!("{}  ▼", sampler_label(&st.comfy_sampler)))).clicked() {
                     st.sampler_list_open = !st.sampler_list_open;
                     st.scheduler_list_open = false;
                 }
                 if st.sampler_list_open {
                     ui.indent("photojanmang-sampler-list", |ui| {
                         for name in SAMPLERS {
-                            if ui.selectable_label(st.comfy_sampler == name, name).clicked() {
+                            if ui.selectable_label(st.comfy_sampler == name, sampler_label(name)).clicked() {
                                 st.comfy_sampler = name.to_owned();
                                 st.sampler_list_open = false;
                             }
@@ -803,6 +830,86 @@ fn show_comfy_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
     }
 }
 
+/// 참조 바이트의 캐시 키. 이름·길이·앞뒤 조각만 해시해, 큰 파일을
+/// 매 프레임 통째로 해시하지 않는다.
+fn reference_key(name: &str, bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hasher);
+    bytes.len().hash(&mut hasher);
+    let head = bytes.len().min(4096);
+    bytes[..head].hash(&mut hasher);
+    if bytes.len() > head {
+        bytes[bytes.len() - head..].hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// 참조 이미지를 슬롯 안에 들어가는 작은 미리보기로 디코딩한다.
+/// 칸(304×120)에 맞춰 비율을 지키고, 블록 평균으로 줄여 계단이
+/// 덜 보이게 한다. 디코딩할 수 없는 형식이면 None이다.
+fn decode_reference_thumb(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let opts = photocraft_codecs::DecodeOptions {
+        limits: photocraft_codecs::Limits { max_width: 8192, max_height: 8192, max_pixels: 8192 * 4096, max_alloc: 8192 * 4096 * 4 },
+        ..Default::default()
+    };
+    let img = photocraft_codecs::decode_with(bytes, &opts).ok()?;
+    let rgba = img.convert(photocraft_codecs::ChannelLayout::Rgba, photocraft_codecs::SampleType::U8);
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    if w == 0 || h == 0 || rgba.data().len() != w * h * 4 {
+        return None;
+    }
+    // 슬롯 안쪽(가로 288, 세로 96)에 비율을 지켜 맞춘다.
+    let scale = (288.0 / w as f32).min(96.0 / h as f32).min(1.0);
+    let tw = ((w as f32 * scale).round() as usize).max(1);
+    let th = ((h as f32 * scale).round() as usize).max(1);
+    let src = rgba.data();
+    let mut out = vec![0u8; tw * th * 4];
+    for y in 0..th {
+        let y0 = y * h / th;
+        let y1 = ((y + 1) * h / th).max(y0 + 1).min(h);
+        for x in 0..tw {
+            let x0 = x * w / tw;
+            let x1 = ((x + 1) * w / tw).max(x0 + 1).min(w);
+            let mut sum = [0u64; 4];
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = (sy * w + sx) * 4;
+                    for c in 0..4 {
+                        sum[c] += src[i + c] as u64;
+                    }
+                }
+            }
+            let n = ((x1 - x0) * (y1 - y0)) as u64;
+            let o = (y * tw + x) * 4;
+            for c in 0..4 {
+                out[o + c] = (sum[c] / n) as u8;
+            }
+        }
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied([tw, th], &out))
+}
+
+/// 슬롯의 미리보기 텍스처. 내용이 바뀐 프레임에만 디코딩한다.
+fn reference_thumb(ctx: &egui::Context, shared: &Arc<Mutex<StripState>>, slot: usize) -> Option<egui::TextureHandle> {
+    let (key, bytes) = {
+        let st = shared.lock().ok()?;
+        let (name, bytes) = st.references.get(slot)?.as_ref()?;
+        let key = reference_key(name, bytes);
+        if let Some((cached_key, tex)) = &st.reference_thumbs[slot]
+            && *cached_key == key
+        {
+            return tex.clone();
+        }
+        (key, bytes.clone())
+    };
+    let tex = decode_reference_thumb(&bytes).map(|img| ctx.load_texture(format!("photojanmang-ref-thumb-{slot}"), img, egui::TextureOptions::LINEAR));
+    if let Ok(mut st) = shared.lock() {
+        st.reference_thumbs[slot] = Some((key, tex.clone()));
+    }
+    tex
+}
+
 /// 참조 패널: 아이콘 열 왼쪽으로 열리는 image1..image4 네 칸.
 /// 칸을 누르면 파일 선택, 끌어다 놓아도 된다. ✕로 비운다.
 fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
@@ -828,15 +935,40 @@ fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
                 let stroke =
                     if hovering { egui::Stroke::new(2.0, egui::Color32::from_rgb(0x1E, 0x6F, 0xD9)) } else { ui.visuals().widgets.noninteractive.bg_stroke };
                 ui.painter().rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
-                let text = match names.get(slot).and_then(|n| n.as_deref()) {
-                    Some(name) => format!(
-                        "image{}\n{}",
-                        slot + 1,
-                        std::path::Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_owned())
-                    ),
-                    None => format!("image{}\nDrop image here\nor click to load", slot + 1),
-                };
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(11.0), ui.visuals().text_color());
+                // 등록된 참조는 어떤 이미지인지 작은 미리보기로 보여주고,
+                // 아래에 image 번호와 파일 이름을 붙인다. 미리보기를 만들
+                // 수 없는 형식이면 이름만 보여준다.
+                let thumb = if names.get(slot).is_some_and(|n| n.is_some()) { reference_thumb(ctx, &shared, slot) } else { None };
+                match (names.get(slot).and_then(|n| n.as_deref()), thumb) {
+                    (Some(name), Some(tex)) => {
+                        let file_name = std::path::Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_owned());
+                        let size = tex.size_vec2();
+                        let area = egui::Rect::from_min_max(rect.min + egui::vec2(6.0, 4.0), rect.max - egui::vec2(6.0, 20.0));
+                        let scale = (area.width() / size.x).min(area.height() / size.y);
+                        let drawn = egui::Rect::from_center_size(area.center(), size * scale);
+                        ui.painter().image(tex.id(), drawn, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                        let label: String = format!("image{} · {file_name}", slot + 1).chars().take(44).collect();
+                        ui.painter().text(
+                            egui::pos2(rect.center().x, rect.bottom() - 10.0),
+                            egui::Align2::CENTER_CENTER,
+                            label,
+                            egui::FontId::proportional(10.0),
+                            ui.visuals().text_color(),
+                        );
+                    }
+                    (Some(name), None) => {
+                        let text = format!(
+                            "image{}\n{}",
+                            slot + 1,
+                            std::path::Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_owned())
+                        );
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(11.0), ui.visuals().text_color());
+                    }
+                    (None, _) => {
+                        let text = format!("image{}\nDrop image here\nor click to load", slot + 1);
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(11.0), ui.visuals().text_color());
+                    }
+                }
                 if let Ok(mut st) = shared.lock() {
                     st.reference_rects[slot] = Some(rect);
                 }
@@ -853,6 +985,7 @@ fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
                 {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reference.png".into());
                     st.references[slot] = Some((name, bytes));
+                    st.last_reference_drop = Some((vec![path], std::time::Instant::now()));
                     if let Some(job_id) = st.last_job_id.clone() {
                         let refs = st.references.clone();
                         let _ = crate::agent_status::attach_references(&job_id, &refs);
@@ -873,6 +1006,7 @@ fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
         && let Ok(mut st) = shared.lock()
     {
         st.references[slot] = None;
+        st.reference_thumbs[slot] = None;
     }
     if let Some(slot) = load_slot {
         let shared = shared.clone();
@@ -913,6 +1047,16 @@ mod tests {
         assert_eq!(model_default_steps("minimax"), 6);
         assert_eq!(scheduler_label("default"), "simple (default)");
         assert!(!SCHEDULERS.contains(&"simple"));
+        assert_eq!(sampler_label("euler"), "euler (default)");
+        assert_eq!(sampler_label("dpmpp_2m"), "dpmpp_2m");
+    }
+
+    #[test]
+    fn reference_thumb_decodes_and_fits_the_slot() {
+        let png = include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.photocraft.png");
+        let thumb = decode_reference_thumb(png).expect("the icon PNG decodes to a thumbnail");
+        assert!(thumb.size[0] <= 288 && thumb.size[1] <= 96, "thumbnail fits the slot: {:?}", thumb.size);
+        assert!(decode_reference_thumb(b"not an image").is_none());
     }
 
     #[test]
