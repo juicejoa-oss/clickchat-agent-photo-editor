@@ -89,6 +89,9 @@ struct StripState {
     /// 진짜 만화 말풍선을 그리는 도구가 아니다.
     speech_armed: bool,
     last_job_id: Option<String>,
+    /// Mark 표시를 끄기 위해 마지막 작업 상태를 마지막으로 확인한 시각.
+    /// 매 프레임 파일을 읽지 않도록 간격을 둔다.
+    mark_checked_at: Option<std::time::Instant>,
     last_job_bounds: Option<[i32; 4]>,
     comfy_open: bool,
     comfy_loaded: bool,
@@ -252,6 +255,13 @@ fn open_next_file(app: &mut PhotocraftApp) {
     }
 }
 
+/// 마지막 지목 작업이 끝났는지. 끝나면 Mark 파란 표시를 끄고 코랄로
+/// 돌아간다. 실패해도 표시는 해제하되, 실패 이유와 Retry는 작업
+/// 목록에서 계속 볼 수 있다.
+fn mark_finished(state: Option<&str>) -> bool {
+    matches!(state, Some("done" | "imported" | "failed" | "cancelled"))
+}
+
 fn selection_bounds(app: &PhotocraftApp) -> Option<[i32; 4]> {
     let st = app.session.active()?;
     let b = st.doc.selection.as_ref()?.content_bounds().intersect(&st.doc.bounds());
@@ -375,6 +385,8 @@ enum AgentIcon {
     Reference,
     Next,
     Comfy,
+    KoFi,
+    YouTube,
 }
 
 /// 열 아이콘 하나를 그린다. 기존 패널 아이콘처럼 선 아이콘이고,
@@ -440,6 +452,18 @@ fn draw_agent_icon(ui: &egui::Ui, rect: egui::Rect, icon: AgentIcon, color: egui
                 painter.circle_filled(egui::pos2(c.x + knob, y), 2.4, color);
             }
         }
+        AgentIcon::KoFi => {
+            // 파란 바탕에 흰 컵: 컵 몸통 + 손잡이 + 받침.
+            let cup = egui::Rect::from_center_size(c + egui::vec2(-1.5, -1.0), egui::vec2(11.0, 9.0));
+            painter.rect_filled(cup, 1.5, color);
+            painter.circle_stroke(c + egui::vec2(5.5, -1.0), 3.2, egui::Stroke::new(1.8, color));
+            painter.hline((c.x - 8.0)..=(c.x + 7.0), c.y + 7.0, egui::Stroke::new(1.8, color));
+        }
+        AgentIcon::YouTube => {
+            // 빨간 바탕에 흰 재생 삼각형 (바탕은 버튼 쪽에서 칠한다).
+            let tri = vec![c + egui::vec2(-3.5, -5.0), c + egui::vec2(-3.5, 5.0), c + egui::vec2(5.5, 0.0)];
+            painter.add(egui::Shape::convex_polygon(tri, color, egui::Stroke::NONE));
+        }
     }
 }
 
@@ -496,7 +520,7 @@ fn toggle_text_area(app: &mut PhotocraftApp, shared: &Arc<Mutex<StripState>>) {
     app.ui.status_error = false;
 }
 
-/// 다섯 버튼을 기존 아이콘 열 안에 그린다. `column`은 도크가 배치한
+/// 일곱 버튼을 기존 아이콘 열 안에 그린다. `column`은 도크가 배치한
 /// 열 rect, `icons_bottom`은 기존 아이콘들이 끝나는 y, `cell`은 기존
 /// 아이콘 셀 높이다. 열이 펼쳐진 상태(iconic 아님)에서는 열 아래쪽
 /// 왼쪽에 같은 아이콘 폭으로 쌓아 버튼이 사라지지 않게 한다.
@@ -509,17 +533,34 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
         if st.marked_doc.is_some() && st.marked_doc != active {
             st.marked_doc = None;
         }
+        // 결과가 레이어로 들어오거나 실패하면 같은 문서에서도 파란
+        // 표시를 끈다. marked/queued/working인 동안만 유지한다.
+        if st.marked_doc.is_some() {
+            let due = st.mark_checked_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(700));
+            if due {
+                st.mark_checked_at = Some(std::time::Instant::now());
+                if mark_finished(st.last_job_id.as_deref().and_then(crate::agent_status::job_state).as_deref()) {
+                    st.marked_doc = None;
+                    st.last_job_id = None;
+                    st.last_job_bounds = None;
+                }
+            }
+        }
         st.marked_doc.is_some()
     };
+    if marked {
+        // 완료를 놓치지 않게 주기적으로 다시 그려 상태를 확인한다.
+        ctx.request_repaint_after(std::time::Duration::from_millis(700));
+    }
     let has_doc = active.is_some();
     let (ref_count, reference_open, speech_armed, comfy_open) =
         shared.lock().map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed, st.comfy_open)).unwrap_or_default();
 
     let width = if iconic { column.width() } else { 40.0 };
-    // 다섯 셀 높이를 열 안에 다 넣는다. 열 아래로 넘치면 위로 당겨,
+    // 일곱 셀 높이를 열 안에 다 넣는다. 열 아래로 넘치면 위로 당겨,
     // 마지막 Comfy settings 아이콘 밑이 잘리지 않게 한다.
-    let top = if iconic { icons_bottom + 10.0 } else { column.bottom() - cell * 5.0 - 8.0 }.min(column.bottom() - cell * 5.0).max(column.top());
-    let area = egui::Rect::from_min_size(egui::pos2(column.left(), top), egui::vec2(width, cell * 5.0));
+    let top = if iconic { icons_bottom + 10.0 } else { column.bottom() - cell * 7.0 - 8.0 }.min(column.bottom() - cell * 7.0).max(column.top());
+    let area = egui::Rect::from_min_size(egui::pos2(column.left(), top), egui::vec2(width, cell * 7.0));
     if !iconic {
         ui.painter().rect_filled(area, 4.0, ui.visuals().panel_fill);
     }
@@ -531,8 +572,8 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
     let mut ref_anchor = area.top();
     let mut comfy_anchor = area.top();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Center)));
-    // 버튼 사이 간격이 있으면 다섯 셀이 영역을 넘쳐 마지막 아이콘
-    // (Comfy settings) 밑이 클립에 잘린다. 기존 아이콘 열처럼 붙인다.
+    // 버튼 사이 간격이 있으면 일곱 셀이 영역을 넘쳐 마지막 아이콘
+    // 밑이 클립에 잘린다. 기존 아이콘 열처럼 붙인다.
     child.spacing_mut().item_spacing = egui::Vec2::ZERO;
     child.set_clip_rect(area.intersect(column));
 
@@ -621,6 +662,24 @@ Mark the selected area for Muse. Give the instruction in the chat. Click again w
                 st.reference_open = false;
             }
         }
+    }
+
+    // Ko-fi: 파란 버튼. 누르면 후원 페이지가 브라우저로 열린다.
+    let kofi_resp = icon_button(&mut child, width, cell, true, false, false);
+    child.painter().rect_filled(kofi_resp.rect.shrink2(egui::vec2(5.0, 4.0)), 5.0, egui::Color32::from_rgb(0x1E, 0x6F, 0xD9));
+    draw_agent_icon(&child, kofi_resp.rect, AgentIcon::KoFi, egui::Color32::WHITE, 0);
+    register_tip(&ctx, kofi_resp.rect, "Ko-fi\nSupport Janmang Muse Lab on Ko-fi.");
+    if kofi_resp.clicked() {
+        crate::links::open(app, &ctx, crate::links::KO_FI);
+    }
+
+    // YouTube: 빨간 버튼. 누르면 채널이 브라우저로 열린다.
+    let youtube_resp = icon_button(&mut child, width, cell, true, false, false);
+    child.painter().rect_filled(youtube_resp.rect.shrink2(egui::vec2(5.0, 5.0)), 5.0, egui::Color32::from_rgb(0xE6, 0x21, 0x17));
+    draw_agent_icon(&child, youtube_resp.rect, AgentIcon::YouTube, egui::Color32::WHITE, 0);
+    register_tip(&ctx, youtube_resp.rect, "YouTube\nWatch Janmang Muse Lab on YouTube.");
+    if youtube_resp.clicked() {
+        crate::links::open(app, &ctx, crate::links::YOUTUBE);
     }
 
     let (comfy_open, reference_open) = shared.lock().map(|st| (st.comfy_open, st.reference_open)).unwrap_or_default();
@@ -1039,6 +1098,17 @@ mod tests {
         steps = 3;
         apply_two_step(&mut steps, &mut before, false);
         assert_eq!((steps, before), (3, None));
+    }
+
+    #[test]
+    fn mark_indicator_clears_only_when_the_job_is_finished() {
+        for state in ["done", "imported", "failed", "cancelled"] {
+            assert!(mark_finished(Some(state)), "{state} clears the blue mark");
+        }
+        for state in ["marked", "queued", "working"] {
+            assert!(!mark_finished(Some(state)), "{state} keeps the blue mark");
+        }
+        assert!(!mark_finished(None));
     }
 
     #[test]

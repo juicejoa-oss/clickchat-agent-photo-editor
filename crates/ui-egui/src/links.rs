@@ -12,6 +12,9 @@ pub const APP_PAGE: &str = "https://getartcraft.com/apps/photocraft";
 pub const TUTORIALS: &str = "https://getartcraft.com/tutorials";
 pub const GITHUB: &str = "https://github.com/storytold/photocraft";
 pub const ISSUES: &str = "https://github.com/storytold/photocraft/issues";
+/// PhotoJanMang 후원·채널 링크 (오른쪽 아이콘 열의 파란·빨간 버튼).
+pub const KO_FI: &str = "https://ko-fi.com/janmangmuse";
+pub const YOUTUBE: &str = "https://www.youtube.com/@janmangmuse";
 
 /// Help-menu link commands: (id, url). Labels live in `menus::UI_COMMANDS`.
 pub const COMMANDS: &[(&str, &str)] =

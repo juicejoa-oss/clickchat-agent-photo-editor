@@ -51,6 +51,95 @@ fn state_label(state: &str) -> &str {
     }
 }
 
+/// 접힌 요약은 누적 개수가 아니라 지금 상태 하나만 보여준다.
+/// 옛 done/failed/queued 기록은 펼친 목록에서만 보인다. 그래야 새
+/// 작업이 도는 동안 옛 실패 숫자가 지금 실패한 것처럼 보이지 않는다.
+/// `live`는 현재 세션 작업 (state, progress 0.0~1.0, error) 목록이다.
+fn summary_text(marks: &[crate::agent_status::AgentJobStatus], live: &[(&str, f32, Option<&str>)], ko: bool) -> String {
+    let working_percent = marks
+        .iter()
+        .filter(|m| m.state == "working")
+        .map(|m| m.percent())
+        .chain(live.iter().filter(|(state, progress, _)| *state == "running" && *progress > 0.2).map(|(_, progress, _)| progress * 100.0))
+        .max_by(f32::total_cmp);
+    let waiting = marks.iter().filter(|m| matches!(m.state.as_str(), "marked" | "queued")).count()
+        + live.iter().filter(|(state, progress, _)| *state == "running" && *progress <= 0.2).count();
+    if let Some(percent) = working_percent {
+        let extra = if waiting > 0 { if ko { format!(" · 대기 {waiting}") } else { format!(" · {waiting} queued") } } else { String::new() };
+        return if ko { format!("뮤즈 작업 · 작업 중 {percent:.0}%{extra}") } else { format!("Muse job · Working {percent:.0}%{extra}") };
+    }
+    if waiting > 0 {
+        return if ko {
+            if waiting > 1 { format!("뮤즈 작업 · 지목 {waiting} · 대기 중") } else { "뮤즈 작업 · 지목됨 · 대기 중".into() }
+        } else if waiting > 1 {
+            format!("Muse jobs · {waiting} marked · waiting")
+        } else {
+            "Muse job · Marked · waiting".into()
+        };
+    }
+    // 활성 작업이 없으면 가장 최근 지목의 결과만 보여준다. 영속 큐의
+    // 지난 세션 기록은 요약에 넣지 않는다.
+    if let Some(mark) = marks.iter().rev().find(|m| matches!(m.state.as_str(), "done" | "imported" | "failed" | "cancelled")) {
+        return match mark.state.as_str() {
+            "failed" => {
+                let reason: String = mark.error.as_deref().unwrap_or_default().chars().take(48).collect();
+                if ko { format!("뮤즈 작업 · 실패: {reason}") } else { format!("Muse job · Failed: {reason}") }
+            }
+            "cancelled" => {
+                if ko {
+                    "뮤즈 작업 · 취소됨".into()
+                } else {
+                    "Muse job · Cancelled".into()
+                }
+            }
+            _ => {
+                if ko {
+                    "뮤즈 작업 · 완료".into()
+                } else {
+                    "Muse job · Done".into()
+                }
+            }
+        };
+    }
+    if let Some((state, _, error)) = live.iter().rev().find(|(state, _, _)| matches!(*state, "done" | "failed" | "cancelled")) {
+        return match *state {
+            "failed" => {
+                let reason: String = error.unwrap_or_default().chars().take(48).collect();
+                if ko { format!("뮤즈 작업 · 실패: {reason}") } else { format!("Muse job · Failed: {reason}") }
+            }
+            "cancelled" => {
+                if ko {
+                    "뮤즈 작업 · 취소됨".into()
+                } else {
+                    "Muse job · Cancelled".into()
+                }
+            }
+            _ => {
+                if ko {
+                    "뮤즈 작업 · 완료".into()
+                } else {
+                    "Muse job · Done".into()
+                }
+            }
+        };
+    }
+    if ko { "뮤즈 작업".into() } else { "Muse jobs".into() }
+}
+
+/// 펼친 목록에서 옛 기록을 지금 작업과 구분하는 상대 시간.
+fn age_label(created_at_ms: u64, now_ms: u64) -> String {
+    if created_at_ms == 0 || now_ms <= created_at_ms {
+        return String::new();
+    }
+    let minutes = (now_ms - created_at_ms) / 60_000;
+    match minutes {
+        0 => "just now".into(),
+        1..=59 => format!("{minutes}m ago"),
+        60..=1439 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
+    }
+}
+
 /// 뮤즈 작업 큐 창을 그린다. 지목 표시와 상태만 보여준다.
 pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let jobs: Vec<_> = app.session.jobs_with_recent().into_iter().filter(|job| job.command == "edit.aiFill").collect();
@@ -74,20 +163,10 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     if jobs.is_empty() && persisted.is_empty() && marks.is_empty() {
         return;
     }
-    let running = jobs.iter().filter(|job| job.state == "running").count() + marks.iter().filter(|m| m.state == "working").count();
-    let waiting = jobs.iter().filter(|job| job.state == "running" && job.progress <= 0.2).count()
-        + marks.iter().filter(|m| matches!(m.state.as_str(), "marked" | "queued")).count();
-    let done = jobs.iter().filter(|job| job.state == "done").count()
-        + persisted.iter().filter(|job| job.state == "done").count()
-        + marks.iter().filter(|m| matches!(m.state.as_str(), "done" | "imported")).count();
-    let failed = jobs.iter().filter(|job| job.state == "failed").count()
-        + persisted.iter().filter(|job| matches!(job.state.as_str(), "failed" | "interrupted")).count()
-        + marks.iter().filter(|m| m.state == "failed").count();
     // 진행 중인 작업이 있으면 퍼센티지가 갱신되도록 주기적으로 다시 그린다.
     if marks.iter().any(|m| m.is_active()) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(700));
     }
-    let working_percent = marks.iter().filter(|m| m.state == "working").map(|m| m.percent()).max_by(f32::total_cmp);
     let expanded = state.lock().map(|guard| guard.expanded).unwrap_or(false);
     let title = crate::i18n::t2("Muse job queue", "뮤즈 작업 큐").to_owned();
     let has_finished = persisted.iter().any(|job| matches!(job.state.as_str(), "done" | "cancelled"));
@@ -100,21 +179,10 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
         .collapsible(false)
         .title_bar(false)
         .show(ui.ctx(), |ui| {
-            // 기본은 상태 요약만 작게. 클릭하면 펼쳐진다.
-            let percent = working_percent.map(|p| format!(" {p:.0}%")).unwrap_or_default();
-            let summary = if crate::i18n::current().code() == "ko" {
-                format!(
-                    "뮤즈 작업  지목 {waiting} · 실행 {running}{percent} · 완료 {done}{}  {}",
-                    if failed > 0 { format!(" · 실패 {failed}") } else { String::new() },
-                    if expanded { "▾" } else { "▸" }
-                )
-            } else {
-                format!(
-                    "Muse jobs  queued {waiting} · running {running}{percent} · done {done}{}  {}",
-                    if failed > 0 { format!(" · failed {failed}") } else { String::new() },
-                    if expanded { "▾" } else { "▸" }
-                )
-            };
+            // 기본은 지금 상태 하나만 작게. 클릭하면 펼쳐져 옛 기록까지
+            // 보인다. 누적 개수는 요약에 넣지 않는다.
+            let live: Vec<(&str, f32, Option<&str>)> = jobs.iter().map(|job| (job.state, job.progress, job.error.as_deref())).collect();
+            let summary = format!("{}  {}", summary_text(&marks, &live, crate::i18n::current().code() == "ko"), if expanded { "▾" } else { "▸" });
             if ui.small_button(summary).clicked() {
                 toggle_expanded = true;
             }
@@ -150,6 +218,13 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
                         crate::i18n::t2("Marked area", "지목한 영역")
                     });
                     ui.label(egui::RichText::new(&mark.document_name).weak());
+                    let age = age_label(
+                        mark.created_at_ms,
+                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+                    );
+                    if !age.is_empty() {
+                        ui.label(egui::RichText::new(age).weak());
+                    }
                     if let (Some(pos), Some(total)) = (mark.queue_position, mark.queue_total)
                         && mark.is_active()
                     {
@@ -255,5 +330,44 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             }
             mark_dirty(&state);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark(state: &str) -> crate::agent_status::AgentJobStatus {
+        crate::agent_status::AgentJobStatus { state: state.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn summary_shows_current_work_not_cumulative_counts() {
+        // 옛 실패·완료·지목이 쌓여 있어도 지금 도는 작업만 보인다.
+        let mut working = mark("working");
+        working.progress_percent = Some(42.0);
+        let mut failed = mark("failed");
+        failed.error = Some("old failure".into());
+        let marks = vec![failed, mark("imported"), mark("marked"), working];
+        let summary = summary_text(&marks, &[], false);
+        assert!(summary.contains("Working 42%"), "{summary}");
+        assert!(!summary.contains("failed"), "old failure stays out of the summary: {summary}");
+        assert!(!summary.contains("done"), "{summary}");
+    }
+
+    #[test]
+    fn summary_falls_back_to_latest_result_only() {
+        let mut failed = mark("failed");
+        failed.error = Some("ComfyUI refused".into());
+        assert_eq!(summary_text(&[mark("imported"), failed], &[], false), "Muse job · Failed: ComfyUI refused");
+        assert_eq!(summary_text(&[mark("failed"), mark("imported")], &[], false), "Muse job · Done");
+        assert_eq!(summary_text(&[mark("marked")], &[], false), "Muse job · Marked · waiting");
+    }
+
+    #[test]
+    fn age_label_separates_old_records() {
+        assert_eq!(age_label(0, 1_000_000), "");
+        assert_eq!(age_label(1_000_000, 1_000_000 + 30 * 60_000), "30m ago");
+        assert_eq!(age_label(1_000_000, 1_000_000 + 3 * 86_400_000), "3d ago");
     }
 }

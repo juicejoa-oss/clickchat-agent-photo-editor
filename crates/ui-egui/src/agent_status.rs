@@ -364,9 +364,27 @@ pub fn save_comfy_settings(value: &Value) -> Result<(), String> {
 }
 
 /// 작업 상태 (marked/queued/working/done/imported...). 없으면 None.
+/// job.json만이 아니라 status.json·result.json까지 합친 표시 상태다.
+/// 스크립트가 status.json에만 done/failed를 쓰고 job.json은 아직
+/// working인 순간에도 완료로 읽혀야 Mark 표시가 제때 돌아온다.
 pub fn job_state(job_id: &str) -> Option<String> {
     let dir = job_dir(job_id)?;
-    read_json(&dir.join("job.json")).and_then(|job| str_field(&job, "state"))
+    let job = read_json(&dir.join("job.json"))?;
+    let exchange = photocraft_engine::ai_queue::exchange_dir()?;
+    let output_dir = exchange.join("output").join(job_id);
+    let inbox_status = read_json(&dir.join("status.json"));
+    let output_status = read_json(&output_dir.join("status.json"));
+    let status = match (inbox_status, output_status) {
+        (Some(a), Some(b)) => Some(if u64_field(&b, "updatedAtMs") >= u64_field(&a, "updatedAtMs") { b } else { a }),
+        (a, b) => a.or(b),
+    };
+    let result = read_json(&output_dir.join("result.json"));
+    let cancel_requested = dir.join("cancel.json").is_file();
+    let merged = merge_status_cancel(&job, status.as_ref(), result.as_ref(), false, cancel_requested);
+    if cancel_requested && merged.is_active() {
+        return Some("cancelled".into());
+    }
+    Some(merged.state)
 }
 
 /// 텍스트 위치 지목: 선택 영역이 글자를 넣을 자리·크기다. 진짜 만화
