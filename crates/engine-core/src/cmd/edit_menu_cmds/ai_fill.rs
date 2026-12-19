@@ -679,6 +679,86 @@ fn keep_changed_only(pixels: &mut [f32], doc: &Document, patch: Rect) {
     }
 }
 
+/// 개인화 파일 템플릿. 편집기가 없을 때만 만들고, 있으면 절대 덮지 않는다.
+/// 머리말이 안전 규칙(개인화로 못 바꾸는 것)과 정리 안내를 들고 있어,
+/// 어떤 에이전트가 읽어도 같은 규칙으로 동작한다.
+fn personal_skill_template() -> String {
+    let version = crate::build_info::CLICKCHAT_VERSION.unwrap_or("unknown");
+    format!(
+        "# PhotoJanMang personal agent skill\n\
+         \n\
+         Last checked against PhotoJanMang {version}. When the version changes,\n\
+         your agent should compare this file against the base skill once.\n\
+         \n\
+         This file is yours. The editor created it once and never overwrites it;\n\
+         updates replace the base skill, not this file. Your agent reads it on\n\
+         every job (its path is in job.json as `personalSkillPath`).\n\
+         \n\
+         ## Safety rules personalization cannot change\n\
+         \n\
+         These come from the base skill and always win over anything written\n\
+         below:\n\
+         \n\
+         - Pixels outside the mask stay exactly as the original; alpha outside\n\
+           the selection is always 0.\n\
+         - Reference roles stay distinct: the photo itself is image1, panel\n\
+           references follow after it.\n\
+         - Text is typeset exactly as the user wrote it, never reworded.\n\
+         - Results go on a new layer; the original layer is never edited in\n\
+           place, and Ctrl+Z always works.\n\
+         - Never declare a job done without checking the result first.\n\
+         \n\
+         ## What personalization may decide\n\
+         \n\
+         Style and defaults below win over the base skill:\n\
+         \n\
+         - Favourite styles, colours and text styles; channel/project rules.\n\
+         - Preferred default model, retry count, stricter checking criteria.\n\
+         - Phrases you use often; character and outfit consistency notes.\n\
+         - The language and shape of reports back to you.\n\
+         \n\
+         ## Keeping this file tidy\n\
+         \n\
+         This file grows as your agent learns your style, and your agent reads\n\
+         it on every job. When it gets long (roughly 200 lines or more), ask\n\
+         your agent to tidy it: merge duplicates and drop entries a newer\n\
+         entry replaced. Tidying must never delete a rule marked [pinned],\n\
+         kept exactly as written, or a decision you have not reversed. Before\n\
+         tidying, the agent saves a dated backup copy next to this file and\n\
+         shows you what it removed. Backups are not read on ordinary jobs;\n\
+         only this file is.\n\
+         \n\
+         ## Your style and defaults\n\
+         \n\
+         <!-- Your agent appends dated entries here. Mark a rule [pinned] to\n\
+              keep it through every tidy-up. -->\n"
+    )
+}
+
+/// 개인화 파일 경로와 템플릿 보장. `%LOCALAPPDATA%\PhotoJanMang\` 아래가
+/// 정본이고(웹뷰 데이터와 같은 자리), 없으면 템플릿을 만든다. 이미 있으면
+/// 절대 덮지 않는다 (`create_new`). 경로를 못 정하면 None.
+pub(crate) fn ensure_personal_skill() -> Option<std::path::PathBuf> {
+    let path = if let Some(p) = std::env::var_os("PHOTOJANMANG_PERSONAL_SKILL_PATH").filter(|p| !p.is_empty()) {
+        std::path::PathBuf::from(p)
+    } else if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()) {
+        std::path::PathBuf::from(local).join("PhotoJanMang").join("AGENT_SKILL_PERSONAL.md")
+    } else if let Some(home) = std::env::var_os("HOME").filter(|p| !p.is_empty()) {
+        std::path::PathBuf::from(home).join(".local").join("share").join("PhotoJanMang").join("AGENT_SKILL_PERSONAL.md")
+    } else {
+        return None;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // create_new: 있으면 실패하고 기존 내용을 그대로 둔다.
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        use std::io::Write as _;
+        let _ = file.write_all(personal_skill_template().as_bytes());
+    }
+    Some(path)
+}
+
 /// 지목 체크: 선택 영역(없으면 전체 문서)을 에이전트 inbox에 남긴다.
 /// 지시는 여기서 받지 않는다. 에이전트에게 채팅으로 넣는다.
 pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
@@ -697,7 +777,8 @@ pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
         for entry in entries.flatten() {
             let Ok(text) = std::fs::read_to_string(entry.path().join("job.json")) else { continue };
             let Ok(job) = serde_json::from_str::<Value>(&text) else { continue };
-            let same = job["documentId"].as_u64() == Some(doc.id.0)
+            let same = job["kind"].as_str() == params["kind"].as_str()
+                && job["documentId"].as_u64() == Some(doc.id.0)
                 && job["bounds"].as_array().is_some_and(|a| {
                     a.len() == 4
                         && a[0].as_i64() == Some(i64::from(patch.x0))
@@ -761,7 +842,30 @@ pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
         "contextContentWidth": content_width,
         "contextContentHeight": content_height,
         "createdAtMs": now_ms,
+        // 개인화 파일 경로: 에이전트가 추측 없이 읽는다. 없으면 편집기가
+        // 템플릿을 만들어 두고, 있으면 절대 덮지 않는다.
+        "personalSkillPath": ensure_personal_skill().map(|p| p.to_string_lossy().into_owned()),
     });
+    if let Some(kind) = params["kind"].as_str().filter(|k| !k.is_empty()) {
+        job["kind"] = json!(kind);
+    }
+    // 캐릭터시트 지목: 선택 영역이 있으면 그 영역이 인물 입력이고
+    // (inputScope=selection, 스크립트가 input.png에서 잘라 쓴다),
+    // 없으면 문서 전체가 인물 입력이다. input.png 자체는 기존 Mark와
+    // 같은 전체 맥락본이다.
+    if params["kind"].as_str() == Some("character_sheet") {
+        let sheet = &params["characterSheet"];
+        let size = sheet["size"].as_u64().filter(|n| matches!(n, 4 | 8 | 16)).unwrap_or(16);
+        let body = sheet["body"].as_str().filter(|b| matches!(*b, "short" | "regular" | "tall")).unwrap_or("regular");
+        job["characterSheet"] = json!({
+            "size": size,
+            "body": body,
+            "headToToe": sheet["headToToe"].as_bool() == Some(true),
+            "closeUps": sheet["closeUps"].as_bool() == Some(true),
+            "expressions": sheet["expressions"].as_bool() == Some(true),
+            "inputScope": if whole_document { "wholeDocument" } else { "selection" },
+        });
+    }
     // 회전·확장 아웃페인팅 지목: 모드·회전각·패딩을 그대로 넘긴다.
     if let Some(mode) = params["mode"].as_str().filter(|m| !m.is_empty()) {
         job["mode"] = json!(mode);
@@ -872,6 +976,52 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
         let result_bounds = meta_rect(&meta, "resultBounds").or_else(|| meta_rect(&meta, "contextBounds"));
         let result_bytes = std::fs::read(dir.join("result.png")).map_err(|e| bad(CMD, e.to_string()))?;
         let (out_w, out_h, rgb) = decode_png(&result_bytes)?;
+        // 캐릭터시트는 원본 문서와 크기가 다르다. 레이어로 억지로 얹으면
+        // 잘리거나 축소돼 망가지므로, 결과 크기 그대로 새 문서로 연다.
+        if meta["kind"].as_str() == Some("character_sheet") || mode == "character_sheet" {
+            let source_job = meta["sourceJobId"].as_str().unwrap_or(&id).to_owned();
+            let doc_name = {
+                let base = meta["documentName"].as_str().filter(|n| !n.is_empty()).unwrap_or("Character");
+                let stem = base.rsplit_once('.').map(|(stem, _)| stem).filter(|stem| !stem.is_empty()).unwrap_or(base);
+                format!("{stem} character sheet")
+            };
+            let mut doc = Document::new(
+                &doc_name,
+                photocraft_geom::Size::new(out_w as u32, out_h as u32),
+                photocraft_color::ColorMode::Rgb,
+                photocraft_color::SampleType::U8,
+            );
+            let mut pixels = vec![0.0f32; out_w * out_h * 4];
+            for (i, px) in rgb.iter().enumerate() {
+                pixels[i * 4] = px[0];
+                pixels[i * 4 + 1] = px[1];
+                pixels[i * 4 + 2] = px[2];
+                pixels[i * 4 + 3] = 1.0;
+            }
+            let mut layer = Layer::raster("Character sheet", PixelFormat::RGBA8);
+            layer.xmp = Some(result_layer_xmp(&source_job));
+            let surface = layer.surface_mut().ok_or_else(|| bad(CMD, "Could not create the character sheet layer"))?;
+            surface.write_region(Rect { x0: 0, y0: 0, x1: out_w as i32, y1: out_h as i32 }, &pixels);
+            surface.prune();
+            doc.insert_above(None, layer);
+            let index = s.add_document(doc, None);
+            let mut meta = meta;
+            meta["state"] = json!("imported");
+            let _ = std::fs::write(dir.join("result.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
+            let inbox_job = exchange.join("inbox").join(&source_job).join("job.json");
+            if let Ok(text) = std::fs::read_to_string(&inbox_job)
+                && let Ok(mut job) = serde_json::from_str::<Value>(&text)
+                && job["outputId"].as_str().is_none_or(|output| output == id)
+            {
+                job["state"] = json!("imported");
+                let _ = std::fs::write(&inbox_job, serde_json::to_string_pretty(&job).unwrap_or_default());
+            }
+            return Ok(json!({"imported": 1, "jobId": id, "sourceJobId": source_job,
+                             "kind": "character_sheet", "openedDocument": index,
+                             "documentName": doc_name,
+                             "width": out_w, "height": out_h,
+                             "seed": meta["seed"], "attempt": meta["attempt"]}));
+        }
         let doc = s.active().ok_or(EngineError::NoDocument)?.doc.clone();
         let doc_rect = doc.bounds();
         let selection_result = is_selection_result(mode, bounds, doc_rect);

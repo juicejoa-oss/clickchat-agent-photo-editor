@@ -84,7 +84,11 @@ MODELS = {
     "ideogram_outpaint_lora": r"ideogram\ideogram-4.6-dev-outpaint.safetensors",
     "minimax_model": "minimax_h3_image_pruned_int8_convrot.safetensors",
     "minimax_clip": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+    # Comfy settings에서 고르는 MiniMax 텍스트 인코더 w4a8 (더 빠름).
+    "minimax_clip_w4a8": "qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors",
     "minimax_vae": "ostris_h3_image_vae_fp16.safetensors",
+    # 캐릭터시트 워크플로(AusBoss) 기본 VAE. 편집 경로의 Ostris VAE와 다르다.
+    "minimax_character_vae": "minimax_h3_image_vae_fp16.safetensors",
     # MiniMax Fast(2스텝 pDMD) LoRA. PC D:\models\loras\minimax_image에 있다.
     "minimax_fast_lora": r"minimax_image\minimax_h3_pdmd_2nfe_comfyui.safetensors",
     "ideogram_dmd_lora": r"ideogram\ideogram-4.6-dev-dmd2-2steps.safetensors",
@@ -585,10 +589,18 @@ def ideogram_graph(prompt, image_name, seed, megapixels=2.0,
     return graph
 
 
+def minimax_clip_name(text_encoder="int8"):
+    """Comfy settings의 MiniMax 텍스트 인코더 선택 -> 실제 CLIPLoader 파일명.
+    모르는 값은 기존 기본값 int8로 접는다 (기존 동작 유지)."""
+    if str(text_encoder or "").lower() == "w4a8":
+        return MODELS["minimax_clip_w4a8"]
+    return MODELS["minimax_clip"]
+
+
 def minimax_graph(prompt, image_name, seed, megapixels=4.0,
                   reference_name=None, reference_mp=1.0, references=(),
                   steps=12, sampler="euler", scheduler="default",
-                  fast_lora=False):
+                  fast_lora=False, text_encoder="int8"):
     # AusBoss MiniMax-H3-Image Generate+Edit의 편집 경로만 추출.
     # Edit Lock(auto) + EditLockRestore, Ostris VAE, 텍스트 인코더 int8,
     # Auto prompt 없음(에이전트 verbatim), SeedVR 없음, grain cleanup Medium.
@@ -598,7 +610,8 @@ def minimax_graph(prompt, image_name, seed, megapixels=4.0,
     # pDMD 2스텝이라 simple 스케줄 + Steps(편집기가 2로 옮긴 값)가 짝이다.
     graph = {
         "1": node("UNETLoader", unet_name=MODELS["minimax_model"], weight_dtype="default"),
-        "2": node("CLIPLoader", clip_name=MODELS["minimax_clip"], type="minimax"),
+        "2": node("CLIPLoader", clip_name=minimax_clip_name(text_encoder),
+                  type="minimax"),
         "3": node("VAELoader", vae_name=MODELS["minimax_vae"]),
         "4": node("LoadImage", image=image_name),
         "21": node("ResizeImageMaskNode", input=["4", 0],
@@ -653,6 +666,229 @@ def minimax_graph(prompt, image_name, seed, megapixels=4.0,
         ref = _reference_nodes(graph, name, mp, slot)
         graph["6"]["inputs"][f"images.image_{slot + 2}"] = ref
     return graph
+
+
+# ── 캐릭터시트 (AusBoss MiniMax H3 Image Character Sheet) ───────────────────
+# 프롬프트 템플릿·ManualSigmas·크기 계산은 사용자가 준 워크플로
+# MiniMax_H3_Image_Character_Sheet__AusBoss.json의 definitions 서브그래프
+# (Write the sheet prompt / Draw the sheet / Write the close-ups prompt /
+# Swap the head turns for expressions)에서 그대로 추출했다. 추측으로
+# 바꾸지 않는다. Grain cleanup은 워크플로 기본값이 꺼짐이라 넣지 않는다.
+
+CHARACTER_SIGMAS = "1.0, 0.967524, 0.887549, 0.75, 0.532774, 0.232009, 0.0"
+CHARACTER_FAST_SIGMAS = "1.0, 0.923077, 0.0"
+CHARACTER_BODY_RATIOS = {"short": 1.7, "regular": 2.2, "tall": 2.5}
+CHARACTER_DEFAULT_EXPRESSIONS = ("calm, relaxed face", "big, warm smile",
+                                 "surprised, raised eyebrows",
+                                 "annoyed, slight frown")
+CHARACTER_DEFAULT_BACKGROUND = "one plain white backdrop, evenly lit with white light"
+
+
+def character_sheet_size(size_mp=16, body="regular"):
+    """워크플로 크기 계산식 그대로:
+    width  = floor(sqrt(mp * 1048576 / (4 * ratio)) / 32) * 32 * 4
+    height = round(width / 4 * ratio / 32) * 32
+    Regular 기준 4MP 2688x1472 / 8MP 3840x2112 / 16MP 5504x3040."""
+    try:
+        mp = float(size_mp)
+    except (TypeError, ValueError):
+        mp = 16.0
+    if mp not in (4.0, 8.0, 16.0):
+        mp = 16.0
+    ratio = CHARACTER_BODY_RATIOS.get(str(body or "regular").lower(), 2.2)
+    width = math.floor(math.sqrt(mp * 1048576 / (4 * ratio)) / 32) * 32 * 4
+    height = round(width / 4 * ratio / 32) * 32
+    return width, height
+
+
+def _trim_detail(text):
+    """워크플로 RegexReplace: 앞 공백과 뒤 공백·마침표를 걷어낸다."""
+    return (text or "").strip().rstrip(" .").strip()
+
+
+def character_background(background=""):
+    return _trim_detail(background) or CHARACTER_DEFAULT_BACKGROUND
+
+
+def character_sheet_prompt(background="", details="", head_to_toe=False):
+    """시트 프롬프트. details(사진에 안 보이는 복장 등)는 두 번 들어간다.
+    비어 있으면 details 문장 두 개가 통째로 빠진다 (워크플로 RegexReplace
+    'Drop a sentence left empty'와 같은 동작)."""
+    framing = ("and every view shows the whole body from head to toe, with the "
+               "shoes on the ground and space above the head and under the feet"
+               if head_to_toe else
+               "framed the same way in each, from the top of the head down to "
+               "the same point as in <Picture 1>")
+    prompt = (
+        "The person in <Picture 1> is <Subject 1>. <Subject 1> is fully "
+        "preserved: the same face, hair, skin, body, clothing and accessories "
+        "as in <Picture 1>. <Subject 1> also has these details: {details}. "
+        "The target image is a character turnaround sheet: four pictures of "
+        "<Subject 1> standing side by side in one row, each the same size, "
+        "separated, never overlapping, on {background}. In every view where "
+        "they can be seen, <Subject 1> has these details: {details}. On the "
+        "far left, <Subject 1> is seen straight from the front, facing the "
+        "camera. Second, <Subject 1> is in a three-quarter view from their "
+        "left side, the face turned toward the left edge of the picture. "
+        "Third, <Subject 1> is in a strict side profile at exactly 90 "
+        "degrees, the nose pointing to the left edge of the picture. On the "
+        "far right, <Subject 1> is seen straight from behind: the back of "
+        "the head and the back are visible, the face is not. <Subject 1> "
+        "holds the same standing pose in all four views, {framing}.")
+    prompt = prompt.replace("{framing}", framing)
+    prompt = prompt.replace("{background}", character_background(background))
+    prompt = prompt.replace("{details}", _trim_detail(details))
+    # details가 비면 "...: ." 문장을 지운다 (워크플로 정규식과 동일).
+    import re as _re
+    return _re.sub(r" [^.\n]*: \.", "", prompt)
+
+
+def character_closeups_prompt(background="", expressions=None):
+    """클로즈업 프롬프트. expressions가 있으면 머리 돌리기 대신 표정 4개."""
+    bg = character_background(background)
+    head = (
+        "The person in <Picture 1> and <Picture 2> is <Subject 1>. "
+        "<Picture 2> shows them from the front, the side and the back. "
+        "<Subject 1> is fully preserved: the same face, hair, skin, "
+        "clothing and accessories as in <Picture 1> and <Picture 2>, with "
+        "anything worn on the head kept on. The target image is a row of "
+        "four close-up pictures of the head and shoulders of <Subject 1> "
+        "side by side, each a square of the same size, separated, never "
+        "overlapping, on {background}. ")
+    if expressions:
+        exprs = [str(e).strip() for e in expressions if str(e).strip()]
+        exprs = (exprs + list(CHARACTER_DEFAULT_EXPRESSIONS))[:4]
+        body = (
+            "Each one shows the head and shoulders from the front with space "
+            "above the head, the face toward the camera. Only the expression "
+            "changes from one to the next. On the far left, the expression "
+            "is: {expression 1}. Second, the expression is: {expression 2}. "
+            "Third, the expression is: {expression 3}. On the far right, "
+            "the expression is: {expression 4}.")
+        prompt = head + body
+        for i, expr in enumerate(exprs, 1):
+            prompt = prompt.replace("{expression %d}" % i, expr)
+    else:
+        prompt = head + (
+            "Each one shows the head and shoulders with space above the "
+            "head, wide enough that everything <Subject 1> wears on the "
+            "head fits inside the picture, also from behind. On the far "
+            "left, the face is seen straight from the front, looking at the "
+            "camera. Second, the face is in a three-quarter view, turned "
+            "toward the left edge of the picture. Third, the face is in a "
+            "strict side profile, the nose pointing to the left edge of the "
+            "picture. On the far right, the back of the head and the hair "
+            "are seen, the face is not visible.")
+    return prompt.replace("{background}", bg)
+
+
+def _character_sampler_nodes(graph, prefix, conditioning_id, model_id, seed,
+                             fast_lora):
+    """ManualSigmas + euler + BasicGuider + SamplerCustomAdvanced 한 벌.
+    prefix로 노드 번호를 갈라 시트/클로즈업이 한 그래프에 같이 들어간다."""
+    graph[prefix + "0"] = node("ManualSigmas", sigmas=CHARACTER_FAST_SIGMAS
+                               if fast_lora else CHARACTER_SIGMAS)
+    graph[prefix + "1"] = node("KSamplerSelect", sampler_name="euler")
+    graph[prefix + "2"] = node("BasicGuider", model=[model_id, 0],
+                               conditioning=[conditioning_id, 0])
+    graph[prefix + "3"] = node("RandomNoise", noise_seed=seed)
+    graph[prefix + "4"] = node("SamplerCustomAdvanced",
+                               noise=[prefix + "3", 0],
+                               guider=[prefix + "2", 0],
+                               sampler=[prefix + "1", 0],
+                               sigmas=[prefix + "0", 0],
+                               latent_image=[conditioning_id, 1])
+    graph[prefix + "5"] = node("VAEDecode", samples=[prefix + "4", 0],
+                               vae=["3", 0])
+    return prefix + "5"
+
+
+def character_sheet_graph(image_name, seed, size_mp=16, body="regular",
+                          head_to_toe=False, close_ups=False,
+                          expressions=False, background="", details="",
+                          expression_texts=None, fast_lora=False,
+                          text_encoder="int8"):
+    """캐릭터시트 API 그래프. 입력은 1MP lanczos 축소, VAE는 워크플로
+    기본 minimax_h3_image_vae_fp16. Close-ups를 켜면 같은 그래프에서
+    시트를 <Picture 2>로 다시 읽어 클로즈업 행을 만들고 시트 아래에
+    붙인다 (워크플로 ImageStitch down, 간격 0)."""
+    width, height = character_sheet_size(size_mp, body)
+    graph = {
+        "1": node("UNETLoader", unet_name=MODELS["minimax_model"],
+                  weight_dtype="default"),
+        "2": node("CLIPLoader", clip_name=minimax_clip_name(text_encoder),
+                  type="minimax"),
+        "3": node("VAELoader", vae_name=MODELS["minimax_character_vae"]),
+        "4": node("LoadImage", image=image_name),
+        # 워크플로 입력 노드: 1MP, lanczos, 32 그리드.
+        "21": node("ResizeImageMaskNode", input=["4", 0],
+                   resize_type="scale total pixels",
+                   **{"resize_type.megapixels": 1.0},
+                   scale_method="lanczos"),
+        "5": node("ResizeImageMaskNode", input=["21", 0],
+                  resize_type="stretch to multiple",
+                  **{"resize_type.multiple": 32}, scale_method="lanczos"),
+        "6": node("MiniMaxH3ImageConditioning", clip=["2", 0], vae=["3", 0],
+                  prompt=character_sheet_prompt(background, details,
+                                                head_to_toe),
+                  width=width, height=height,
+                  **{"images.image_1": ["5", 0]}),
+    }
+    loras = [(MODELS["minimax_fast_lora"], 1.0)] if fast_lora else []
+    model_id = _apply_loras(graph, "1", "2", loras)
+    sheet_id = _character_sampler_nodes(graph, "3", "6", model_id, seed,
+                                        fast_lora)
+    if close_ups:
+        # 클로즈업 행: 시트와 같은 폭, 높이는 폭의 1/4 (32 그리드).
+        close_height = round(width / 4 / 32) * 32
+        graph["7"] = node(
+            "MiniMaxH3ImageConditioning", clip=["2", 0], vae=["3", 0],
+            prompt=character_closeups_prompt(
+                background,
+                expression_texts if expressions else None),
+            width=width, height=close_height,
+            **{"images.image_1": ["5", 0], "images.image_2": [sheet_id, 0]})
+        close_id = _character_sampler_nodes(graph, "4", "7", model_id, seed,
+                                            fast_lora)
+        graph["8"] = node("ImageStitch", image1=[sheet_id, 0],
+                          image2=[close_id, 0], direction="down",
+                          match_image_size=True, spacing_width=0,
+                          spacing_color="white")
+        graph["17"] = node("SaveImage", images=["8", 0],
+                           filename_prefix="photojanmang-character")
+    else:
+        graph["17"] = node("SaveImage", images=[sheet_id, 0],
+                           filename_prefix="photojanmang-character")
+    return graph
+
+
+def character_input_png(input_png, meta):
+    """인물 입력. 선택 영역 지목(inputScope=selection)이면 input.png에서
+    그 영역만 잘라 쓰고, 아니면 문서 전체를 쓴다. input.png는 맥락본이라
+    contextContentWidth/Height와 documentBounds로 좌표를 맞춘다."""
+    sheet = meta.get("characterSheet") if isinstance(
+        meta.get("characterSheet"), dict) else {}
+    bounds, doc = _rect(meta.get("bounds")), _rect(meta.get("documentBounds"))
+    if sheet.get("inputScope") != "selection" or not bounds or not doc:
+        return input_png
+    try:
+        decoded = decode_png(input_png)
+    except Exception:
+        return input_png
+    w, h, channels, pixels = decoded
+    content_w = int(meta.get("contextContentWidth") or w)
+    content_h = int(meta.get("contextContentHeight") or h)
+    dw, dh = max(1, doc[2] - doc[0]), max(1, doc[3] - doc[1])
+    x0 = max(0, min(content_w - 1, round((bounds[0] - doc[0]) * content_w / dw)))
+    x1 = max(x0 + 1, min(content_w, round((bounds[2] - doc[0]) * content_w / dw)))
+    y0 = max(0, min(content_h - 1, round((bounds[1] - doc[1]) * content_h / dh)))
+    y1 = max(y0 + 1, min(content_h, round((bounds[3] - doc[1]) * content_h / dh)))
+    rgb = _to_rgb(w, h, channels, pixels)
+    crop = bytearray()
+    for y in range(y0, y1):
+        start = (y * w + x0) * 3
+        crop += rgb[start:start + (x1 - x0) * 3]
+    return encode_png(x1 - x0, y1 - y0, 3, crop)
 
 
 def outpaint_graph(prompt, canvas_name, mask_name, seed, lora_name=None,
@@ -729,6 +965,9 @@ STAGE_LABELS = {"20": "writing prompt (Magic Prompt)", "14": "generating",
                 "48": "SeedVR upscale 2x", "49": "SeedVR upscale 2x",
                 "51": "SeedVR upscale 2x", "32": "generating (MiniMax)",
                 "34": "generating (MiniMax)", "36": "generating (MiniMax)",
+                "35": "decoding character sheet",
+                "44": "generating close-ups", "45": "decoding close-ups",
+                "8": "stitching close-ups under the sheet",
                 "17": "saving"}
 
 
@@ -1259,7 +1498,11 @@ def parse_pad(args, meta):
 def job_mode(args, meta, pad, rotate_deg):
     if args.mode:
         return args.mode
+    if str(meta.get("kind") or "").lower() == "character_sheet":
+        return "character_sheet"
     mode = str(meta.get("mode") or meta.get("kind") or meta.get("task") or "").lower()
+    if mode == "character_sheet":
+        return "character_sheet"
     if mode in ("speech", "speech-bubble", "bubble", "text") or meta.get("textArea"):
         # 편집 지목에 텍스트 위치만 붙은 경우(bounds != textBounds)는
         # 한 번에 처리하는 edit다. 텍스트만 지목하면 speech 경로
@@ -1346,7 +1589,9 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
         rotate_deg = job_rotate(args, meta)
         mode = job_mode(args, meta, pad, rotate_deg)
         ensure_comfy(status)
-        reference_paths = find_references(job_dir, meta)
+        # 캐릭터시트 입력은 인물 사진 1장뿐이다 (클로즈업의 <Picture 2>는
+        # 완성된 시트). 참조 슬롯은 이 모드에서 쓰지 않는다.
+        reference_paths = [] if mode == "character_sheet" else find_references(job_dir, meta)
         reference_path = reference_paths[0] if reference_paths else None
         if mode == "generate" and reference_path:
             raise JobError("reference images are not supported for blank-canvas "
@@ -1380,7 +1625,50 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
         canvas_geometry = None
         context_bounds = None
         bounds = meta.get("bounds")
-        if mode == "generate" or (mode == "edit" and meta.get("blankCanvas")):
+        if mode == "character_sheet":
+            if not input_png:
+                raise JobError(f"job {job_id} has no input.png for the character sheet")
+            sheet = meta.get("characterSheet") if isinstance(
+                meta.get("characterSheet"), dict) else {}
+            settings = {}
+            try:
+                settings = json.loads((Path(args.exchange) / "comfy-settings.json").read_text(encoding="utf-8"))
+            except Exception:
+                pass
+            loras = settings.get("loras") if isinstance(settings.get("loras"), list) else []
+            # 배경·안 보이는 복장·표정은 채팅 지시를 에이전트가 옵션으로
+            # 넘긴다. --prompt만 왔으면 details로 본다. 재시도 때는
+            # job에 저장해 둔 값을 다시 쓴다.
+            background = getattr(args, "background", "") or meta.get("characterBackground") or ""
+            details = getattr(args, "details", "") or meta.get("characterDetails") or (
+                "" if instruction.strip().lower() in ("character sheet", "캐릭터시트")
+                else instruction)
+            expressions = list(getattr(args, "expression", []) or []) or meta.get("characterExpressions")
+            meta.update({"characterBackground": background,
+                         "characterDetails": details,
+                         "characterExpressions": expressions})
+            prompt = character_sheet_prompt(background, details,
+                                            bool(sheet.get("headToToe")))
+            megapixels = sheet.get("size") or 16
+            status.update(percent=4, stage="uploading character photo")
+            image_name = upload(character_input_png(input_png, meta),
+                                f"{output_id}-character.png")
+            try:
+                post_json("/free", {"unload_models": True, "free_memory": True})
+            except Exception:
+                pass
+            graph = character_sheet_graph(
+                image_name, seed, size_mp=sheet.get("size") or 16,
+                body=sheet.get("body") or "regular",
+                head_to_toe=bool(sheet.get("headToToe")),
+                close_ups=bool(sheet.get("closeUps")),
+                expressions=bool(sheet.get("expressions")),
+                background=background, details=details,
+                expression_texts=expressions,
+                fast_lora=bool(settings.get("minimaxFastLora")
+                               or "minimax-fast" in loras),
+                text_encoder=settings.get("minimaxTextEncoder") or "int8")
+        elif mode == "generate" or (mode == "edit" and meta.get("blankCanvas")):
             mode = "generate"
             w = max(512, min(2048, int(meta.get("contextWidth", 1024))))
             h = max(512, min(2048, int(meta.get("contextHeight", 1024))))
@@ -1463,7 +1751,8 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                     sampler=settings.get("sampler") or "euler",
                     scheduler=settings.get("scheduler") or "default",
                     fast_lora=bool(settings.get("minimaxFastLora")
-                                   or "minimax-fast" in loras))
+                                   or "minimax-fast" in loras),
+                    text_encoder=settings.get("minimaxTextEncoder") or "int8")
             else:
                 graph = ideogram_graph(prompt, image_name, seed,
                                        megapixels=megapixels,
@@ -1498,6 +1787,8 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                   "contextBounds": context_bounds,
                   "resultBounds": context_bounds or meta.get("documentBounds"),
                   "blankCanvas": mode == "generate",
+                  "kind": "character_sheet" if mode == "character_sheet" else meta.get("kind"),
+                  "characterSheet": meta.get("characterSheet"),
                   "mode": mode, "canvas": canvas_geometry,
                   "instruction": instruction, "prompt": prompt,
                   "layerName": name, "seed": seed, "attempt": attempt,
@@ -1506,7 +1797,7 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                   "megapixels": megapixels,
                   "seedvr": bool(getattr(args, "seedvr", False)
                                  or meta.get("seedvr")),
-                  "backend": getattr(args, "backend", "ideogram") or "ideogram",
+                  "backend": "minimax" if mode == "character_sheet" else (getattr(args, "backend", "ideogram") or "ideogram"),
                   "autoPrompt": False if (getattr(args, "backend", "") == "minimax")
                   else not bool(getattr(args, "no_auto_prompt", False)
                                 or meta.get("noAutoPrompt")),
@@ -1601,7 +1892,14 @@ def main():
                     help="draw another candidate for a finished/failed mark with a new seed")
     ap.add_argument("--retry-file", default="",
                     help="retry request JSON ({seed, prompt, instruction, label})")
-    ap.add_argument("--mode", choices=["edit", "generate", "outpaint", "speech"], default="")
+    ap.add_argument("--mode", choices=["edit", "generate", "outpaint", "speech", "character_sheet"], default="")
+    ap.add_argument("--background", default="",
+                    help="character sheet background (empty = plain white)")
+    ap.add_argument("--details", default="",
+                    help="character sheet details the photo does not show, "
+                         "e.g. 'blue jeans and white sneakers'")
+    ap.add_argument("--expression", action="append", default=[],
+                    help="character close-up expression, left to right; repeat 4 times")
     ap.add_argument("--rotate", type=float, default=None, help="degrees, outpaint mode")
     ap.add_argument("--pad", default="", help="left,top,right,bottom pixels, outpaint mode")
     for side in ("left", "top", "right", "bottom"):
@@ -1694,6 +1992,9 @@ def main():
             (meta.get("instruction") if effective_retry else "") or ""
         label = (labels[index] if index < len(labels) else "") or \
             retry_req.get("label") or ""
+        if not instruction.strip() and str(meta.get("kind") or "") == "character_sheet":
+            instruction = "Character sheet"
+            label = label or "Character sheet"
         if not instruction.strip():
             # 편집기에도 이유가 보이게 상태 파일에 남긴다. job은 marked로
             # 둬서 지시가 오면 그대로 집어간다.

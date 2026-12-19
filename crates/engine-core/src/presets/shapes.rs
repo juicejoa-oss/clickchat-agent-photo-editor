@@ -33,6 +33,26 @@ mod define_custom_shape_picker_tests;
 /// in Photoshop (#14296); the Shapes panel keeps this group.
 pub const CUSTOM_GROUP: &str = "Custom Shapes";
 
+/// A preset's own fill/stroke, applied when it is placed (speech bubbles
+/// are white with a black outline whatever the tool is set to; a whisper
+/// bubble's outline is dashed, a system box is dark). Colours are
+/// `#rrggbb`; `dashes` are multiples of the stroke width, as in
+/// `shape.create`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
+pub struct ShapeStyle {
+    pub fill: Option<String>,
+    pub stroke_color: Option<String>,
+    pub stroke_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dashes: Vec<f64>,
+}
+
+impl ShapeStyle {
+    fn bubble() -> Self {
+        ShapeStyle { fill: Some("#ffffff".into()), stroke_color: Some("#000000".into()), stroke_width: Some(2.0), dashes: Vec::new() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, craft_ui_macros::PlainData)]
 pub struct ShapePreset {
     pub name: String,
@@ -40,6 +60,10 @@ pub struct ShapePreset {
     /// An imported library's opaque identity; old and locally drawn presets need none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Fill/stroke the preset places with, over the tool's. `None` follows
+    /// the tool, as every preset did before speech bubbles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_style: Option<ShapeStyle>,
 }
 
 impl Named for ShapePreset {
@@ -199,10 +223,61 @@ fn shout() -> String {
     s + "Z M 30 70 L 14 100 L 46 74 Z"
 }
 
+/// A scalloped cloud outline (thought cloud): arcs around an ellipse,
+/// with the two small circles trailing to the speaker.
+fn thought_cloud() -> String {
+    let mut s = String::new();
+    let n = 12;
+    for k in 0..n {
+        let a0 = std::f64::consts::TAU * k as f64 / n as f64;
+        let a1 = std::f64::consts::TAU * (k + 1) as f64 / n as f64;
+        let am = (a0 + a1) / 2.0;
+        let p = |a: f64, r: f64| (50.0 + 50.0 * r * a.cos(), 38.0 + 38.0 * r * a.sin());
+        let (x0, y0) = p(a0, 0.92);
+        let (xm, ym) = p(am, 1.0);
+        let (x1, y1) = p(a1, 0.92);
+        if k == 0 {
+            s += &format!("M {x0:.3} {y0:.3} ");
+        }
+        s += &format!("Q {xm:.3} {ym:.3} {x1:.3} {y1:.3} ");
+    }
+    s + "Z O 24 84 8 O 10 96 4"
+}
+
+/// A wavy outline (trembling bubble): a sine ripple around an ellipse,
+/// plus a tail.
+fn trembling() -> String {
+    let mut s = String::new();
+    let n = 72;
+    for k in 0..n {
+        let a = std::f64::consts::TAU * k as f64 / n as f64;
+        let r = 1.0 + 0.045 * (9.0 * a).sin();
+        let (x, y) = (50.0 + 50.0 * r * a.cos(), 40.0 + 40.0 * r * a.sin());
+        s += &format!("{} {x:.3} {y:.3} ", if k == 0 { "M" } else { "L" });
+    }
+    s + "Z M 34 74 L 16 100 L 48 78 Z"
+}
+
 /// Built-in groups (our own drawings).
 pub fn builtin() -> Vec<Group<ShapePreset>> {
     let mk = |list: Vec<(&str, String)>| -> Vec<ShapePreset> {
-        list.into_iter().filter_map(|(n, src)| parse(&src).ok().map(|path| ShapePreset { name: n.into(), path, id: None })).collect()
+        list.into_iter()
+            .filter_map(|(n, src)| parse(&src).ok().map(|path| ShapePreset { name: n.into(), path, id: None, default_style: None }))
+            .collect()
+    };
+    // Speech bubbles place white with a black outline whatever the tool
+    // holds; whisper/system override the style (dashed / dark fill).
+    let bubbles = |list: Vec<(&str, String, Option<ShapeStyle>)>| -> Vec<ShapePreset> {
+        list.into_iter()
+            .filter_map(|(n, src, style)| {
+                parse(&src).ok().map(|path| ShapePreset {
+                    name: n.into(),
+                    path,
+                    id: None,
+                    default_style: Some(style.unwrap_or_else(ShapeStyle::bubble)),
+                })
+            })
+            .collect()
     };
     let s = |x: &str| x.to_string();
     vec![
@@ -235,16 +310,47 @@ pub fn builtin() -> Vec<Group<ShapePreset>> {
         ),
         Group::new(
             "Speech Bubbles",
-            mk(vec![
+            bubbles(vec![
                 (
                     "Speech Bubble",
                     s(
                         "M 15 5 L 85 5 C 93 5 100 12 100 20 L 100 60 C 100 68 93 75 85 75 L 45 75 L 20 98 L 25 75 L 15 75 C 7 75 0 68 0 60 L 0 20 C 0 12 7 5 15 5 Z",
                     ),
+                    None,
                 ),
-                ("Round Bubble", s("M 50 5 C 78 5 100 22 100 42 C 100 62 78 79 50 79 C 44 79 38 78 33 77 L 12 95 L 18 72 C 7 65 0 54 0 42 C 0 22 22 5 50 5 Z")),
-                ("Thought Bubble", s("M 50 5 C 78 5 100 20 100 38 C 100 56 78 71 50 71 C 22 71 0 56 0 38 C 0 20 22 5 50 5 Z O 22 82 8 O 9 95 5")),
-                ("Shout Bubble", shout()),
+                ("Round Bubble", s("M 50 5 C 78 5 100 22 100 42 C 100 62 78 79 50 79 C 44 79 38 78 33 77 L 12 95 L 18 72 C 7 65 0 54 0 42 C 0 22 22 5 50 5 Z"), None),
+                ("Thought Bubble", s("M 50 5 C 78 5 100 20 100 38 C 100 56 78 71 50 71 C 22 71 0 56 0 38 C 0 20 22 5 50 5 Z O 22 82 8 O 9 95 5"), None),
+                ("Shout Bubble", shout(), None),
+                // Narration: a plain box with no tail.
+                ("Narration Box", s("M 2 8 L 98 8 L 98 92 L 2 92 Z"), None),
+                ("Thought Cloud", thought_cloud(), None),
+                (
+                    "Whisper Bubble",
+                    s("M 50 5 C 78 5 100 22 100 42 C 100 62 78 79 50 79 C 44 79 38 78 33 77 L 12 95 L 18 72 C 7 65 0 54 0 42 C 0 22 22 5 50 5 Z"),
+                    Some(ShapeStyle { dashes: vec![3.0, 2.0], ..ShapeStyle::bubble() }),
+                ),
+                ("Trembling Bubble", trembling(), None),
+                // Phone/broadcast: a double outline. The inner ring is a
+                // second subpath; the fill covers both, the stroke draws both.
+                (
+                    "Phone Bubble",
+                    s(
+                        "M 15 2 L 85 2 C 93 2 100 9 100 17 L 100 58 C 100 66 93 73 85 73 L 45 73 L 20 98 L 25 73 L 15 73 C 7 73 0 66 0 58 L 0 17 C 0 9 7 2 15 2 Z M 15 9 L 85 9 C 89 9 93 13 93 17 L 93 58 C 93 62 89 66 85 66 L 15 66 C 11 66 7 62 7 58 L 7 17 C 7 13 11 9 15 9 Z",
+                    ),
+                    None,
+                ),
+                // System window: a dark rounded box with a light outline,
+                // so white system text reads on it.
+                (
+                    "System Box",
+                    s("M 12 5 L 88 5 C 95 5 100 10 100 17 L 100 83 C 100 90 95 95 88 95 L 12 95 C 5 95 0 90 0 83 L 0 17 C 0 10 5 5 12 5 Z"),
+                    Some(ShapeStyle {
+                        fill: Some("#1a1d2e".into()),
+                        stroke_color: Some("#8fd8ff".into()),
+                        stroke_width: Some(2.0),
+                        dashes: Vec::new(),
+                    }),
+                ),
             ]),
         ),
         Group::new(
@@ -293,7 +399,7 @@ pub fn builtin() -> Vec<Group<ShapePreset>> {
 
 /// Edit › Define Custom Shape results, in the order defined.
 pub fn custom_shapes(s: &Session) -> Vec<ShapePreset> {
-    s.edit_state.custom_shapes.iter().map(|c| ShapePreset { name: c.name.clone(), path: c.path.clone(), id: None }).collect()
+    s.edit_state.custom_shapes.iter().map(|c| ShapePreset { name: c.name.clone(), path: c.path.clone(), id: None, default_style: None }).collect()
 }
 
 /// Every shape the panel shows: the preset groups plus Define Custom Shape results.
@@ -405,6 +511,30 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
             q[k] = v.clone();
         }
     }
+    // A preset with its own style (speech bubbles) places with that style,
+    // not the tool's: the panel and the tool both pass the tool fill, and a
+    // bubble that follows it comes out foreground-coloured. An explicit
+    // `"usePresetStyle": false` keeps the caller's fill/stroke.
+    if let Some(style) = &shape.default_style
+        && p.get("usePresetStyle").and_then(Value::as_bool) != Some(false)
+    {
+        if let Some(fill) = &style.fill {
+            q["fill"] = json!(fill);
+        }
+        if style.stroke_color.is_some() || style.stroke_width.is_some() || !style.dashes.is_empty() {
+            let mut stroke = json!({});
+            if let Some(color) = &style.stroke_color {
+                stroke["color"] = json!(color);
+            }
+            if let Some(width) = style.stroke_width {
+                stroke["width"] = json!(width);
+            }
+            if !style.dashes.is_empty() {
+                stroke["dashes"] = json!(style.dashes);
+            }
+            q["stroke"] = stroke;
+        }
+    }
     let mut r = super::call(s, "shape.create", q)?;
     r["preset"] = json!(shape.name);
     Ok(r)
@@ -437,7 +567,7 @@ fn new_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let name = unique_name(&s.presets().shapes, str_param(p, "name").unwrap_or("Shape"));
     let gi = group_index(&mut s.presets_mut().shapes, str_param(p, "group"));
     let group = s.presets().shapes[gi].name.clone();
-    s.presets_mut().shapes[gi].items.push(ShapePreset { name: name.clone(), path, id });
+    s.presets_mut().shapes[gi].items.push(ShapePreset { name: name.clone(), path, id, default_style: None });
     presets_changed(s);
     Ok(json!({"name": name, "group": group}))
 }
@@ -538,4 +668,43 @@ pub fn specs() -> Vec<CommandSpec> {
             journal: true,
         },
     ]
+}
+
+#[cfg(test)]
+mod speech_bubble_tests {
+    use super::*;
+
+    #[test]
+    fn speech_bubbles_group_has_ten_with_default_styles() {
+        let groups = builtin();
+        let group = groups.iter().find(|g| g.name == "Speech Bubbles").expect("group");
+        let names: Vec<&str> = group.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Speech Bubble",
+                "Round Bubble",
+                "Thought Bubble",
+                "Shout Bubble",
+                "Narration Box",
+                "Thought Cloud",
+                "Whisper Bubble",
+                "Trembling Bubble",
+                "Phone Bubble",
+                "System Box"
+            ]
+        );
+        for item in &group.items {
+            assert!(!item.path.subpaths.is_empty(), "{} has a path", item.name);
+            assert!(item.default_style.is_some(), "{} places with its own style", item.name);
+        }
+        let style = |name: &str| group.items.iter().find(|i| i.name == name).and_then(|i| i.default_style.clone()).unwrap();
+        assert_eq!(style("Speech Bubble").fill.as_deref(), Some("#ffffff"));
+        assert_eq!(style("Speech Bubble").stroke_color.as_deref(), Some("#000000"));
+        assert!(!style("Whisper Bubble").dashes.is_empty(), "whisper outline is dashed");
+        assert_ne!(style("System Box").fill.as_deref(), Some("#ffffff"), "system box is dark");
+        // Other groups keep following the tool.
+        let symbols = groups.iter().find(|g| g.name == "Symbols").expect("group");
+        assert!(symbols.items.iter().all(|i| i.default_style.is_none()));
+    }
 }

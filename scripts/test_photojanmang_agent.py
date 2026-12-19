@@ -70,5 +70,97 @@ class GraphSettingsTest(unittest.TestCase):
         self.assert_no_dangling(graph)
 
 
+class CharacterSheetTest(unittest.TestCase):
+    def assert_no_dangling(self, graph):
+        for node in graph.values():
+            for value in node["inputs"].values():
+                if isinstance(value, list) and len(value) == 2:
+                    self.assertIn(value[0], graph)
+
+    def test_sheet_sizes_match_workflow_formula(self):
+        self.assertEqual(agent.character_sheet_size(4, "regular"), (2688, 1472))
+        self.assertEqual(agent.character_sheet_size(8, "regular"), (3840, 2112))
+        self.assertEqual(agent.character_sheet_size(16, "regular"), (5504, 3040))
+        # Short/Tall은 비율만 바꾼 같은 계산식이다.
+        short = agent.character_sheet_size(16, "short")
+        tall = agent.character_sheet_size(16, "tall")
+        self.assertLess(short[1] / short[0], 3040 / 5504)
+        self.assertGreater(tall[1] / tall[0], 3040 / 5504)
+
+    def test_sheet_prompt_details_twice_and_views_in_order(self):
+        prompt = agent.character_sheet_prompt("", "blue jeans and white sneakers.", True)
+        self.assertEqual(prompt.count("blue jeans and white sneakers"), 2)
+        self.assertIn("one plain white backdrop", prompt)
+        self.assertIn("exactly 90 degrees", prompt)
+        self.assertIn("the face is not", prompt)
+        self.assertIn("head to toe", prompt)
+        self.assertLess(prompt.index("straight from the front"),
+                        prompt.index("three-quarter"))
+        self.assertLess(prompt.index("three-quarter"),
+                        prompt.index("strict side profile"))
+        self.assertLess(prompt.index("strict side profile"),
+                        prompt.index("straight from behind"))
+
+    def test_sheet_prompt_without_details_drops_both_sentences(self):
+        prompt = agent.character_sheet_prompt("a neon city street at night", "")
+        self.assertNotIn("details:", prompt)
+        self.assertIn("a neon city street at night", prompt)
+        self.assertIn("framed the same way", prompt)
+
+    def test_character_graph_defaults(self):
+        graph = agent.character_sheet_graph("i.png", 7)
+        cond = nodes(graph, "MiniMaxH3ImageConditioning")[0]["inputs"]
+        self.assertEqual((cond["width"], cond["height"]), (5504, 3040))
+        self.assertIn("images.image_1", cond)
+        self.assertEqual(nodes(graph, "ManualSigmas")[0]["inputs"]["sigmas"],
+                         agent.CHARACTER_SIGMAS)
+        self.assertEqual(nodes(graph, "KSamplerSelect")[0]["inputs"]["sampler_name"],
+                         "euler")
+        self.assertEqual(nodes(graph, "VAELoader")[0]["inputs"]["vae_name"],
+                         "minimax_h3_image_vae_fp16.safetensors")
+        resize = [n for n in nodes(graph, "ResizeImageMaskNode")
+                  if n["inputs"].get("resize_type") == "scale total pixels"][0]
+        self.assertEqual(resize["inputs"]["resize_type.megapixels"], 1.0)
+        self.assertEqual(resize["inputs"]["scale_method"], "lanczos")
+        self.assertEqual(lora_names(graph), [])
+        self.assert_no_dangling(graph)
+
+    def test_character_graph_fast_and_w4a8(self):
+        graph = agent.character_sheet_graph("i.png", 7, fast_lora=True,
+                                            text_encoder="w4a8")
+        self.assertEqual(nodes(graph, "ManualSigmas")[0]["inputs"]["sigmas"],
+                         agent.CHARACTER_FAST_SIGMAS)
+        self.assertEqual(lora_names(graph), [agent.MODELS["minimax_fast_lora"]])
+        self.assertEqual(nodes(graph, "CLIPLoader")[0]["inputs"]["clip_name"],
+                         "qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors")
+        self.assert_no_dangling(graph)
+
+    def test_character_graph_closeups_and_expressions(self):
+        graph = agent.character_sheet_graph(
+            "i.png", 7, size_mp=4, close_ups=True, expressions=True,
+            expression_texts=["calm", "smile", "surprised", "annoyed"])
+        conds = nodes(graph, "MiniMaxH3ImageConditioning")
+        self.assertEqual(len(conds), 2)
+        close = [c["inputs"] for c in conds if "images.image_2" in c["inputs"]][0]
+        self.assertEqual(close["width"], 2688)
+        self.assertEqual(close["height"], round(2688 / 4 / 32) * 32)
+        for word in ("calm", "smile", "surprised", "annoyed"):
+            self.assertIn(word, close["prompt"])
+        stitch = nodes(graph, "ImageStitch")[0]["inputs"]
+        self.assertEqual(stitch["direction"], "down")
+        self.assert_no_dangling(graph)
+
+    def test_minimax_text_encoder_selection(self):
+        self.assertEqual(agent.minimax_clip_name("int8"),
+                         "qwen3vl_32b_minimax_h3_int8_convrot.safetensors")
+        self.assertEqual(agent.minimax_clip_name("w4a8"),
+                         "qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors")
+        self.assertEqual(agent.minimax_clip_name("bogus"),
+                         agent.minimax_clip_name("int8"))
+        graph = agent.minimax_graph("p", "i.png", 1, text_encoder="w4a8")
+        self.assertEqual(nodes(graph, "CLIPLoader")[0]["inputs"]["clip_name"],
+                         "qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors")
+
+
 if __name__ == "__main__":
     unittest.main()

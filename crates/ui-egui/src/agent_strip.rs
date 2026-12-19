@@ -88,11 +88,28 @@ struct StripState {
     /// 텍스트 위치 모드: 선택 영역이 글자를 넣을 자리·크기다.
     /// 진짜 만화 말풍선을 그리는 도구가 아니다.
     speech_armed: bool,
+    /// Text area가 붙은 작업. 그 작업이 끝나면 파란 표시를 원래대로
+    /// 돌린다 (Mark 표시 복귀와 같은 규칙). 작업 없이 미리 켜 둔
+    /// Text area는 건드리지 않는다.
+    speech_job_id: Option<String>,
     last_job_id: Option<String>,
     /// Mark 표시를 끄기 위해 마지막 작업 상태를 마지막으로 확인한 시각.
     /// 매 프레임 파일을 읽지 않도록 간격을 둔다.
     mark_checked_at: Option<std::time::Instant>,
     last_job_bounds: Option<[i32; 4]>,
+    character_open: bool,
+    /// 캐릭터시트 선택지. 0/빈 문자열은 기본값(16MP/Regular)이다.
+    character_size: u32,
+    character_body: String,
+    character_head_to_toe: bool,
+    character_close_ups: bool,
+    character_expressions: bool,
+    /// 캐릭터시트 지목한 문서와 작업. 작업이 marked/queued/working인
+    /// 동안 Character 버튼이 파랗다. 결과는 새 문서로 열리므로 문서를
+    /// 바꿔도 표시는 작업이 끝날 때까지 유지한다.
+    character_marked_doc: Option<(u64, Option<String>)>,
+    character_job_id: Option<String>,
+    character_panel_height: f32,
     comfy_open: bool,
     comfy_loaded: bool,
     comfy_model: String,
@@ -100,6 +117,9 @@ struct StripState {
     comfy_skin: bool,
     comfy_minimax_fast: bool,
     comfy_sampler: String,
+    /// MiniMax 텍스트 인코더: "int8"(기본) | "w4a8"(빠름).
+    comfy_text_encoder: String,
+    encoder_list_open: bool,
     comfy_scheduler: String,
     comfy_steps: u32,
     /// 2스텝 LoRA를 켜기 전 Steps. 끄면 이 값으로 돌아간다.
@@ -304,6 +324,9 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     {
         match crate::agent_status::attach_text(job_id, Some(text_bounds)) {
             Ok(()) => {
+                if let Ok(mut st) = shared.lock() {
+                    st.speech_job_id = Some(job_id.clone());
+                }
                 app.ui.status = "Text area attached to the mark. Give the edit and the text together in the chat.".into();
                 app.ui.status_error = false;
             }
@@ -324,7 +347,12 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
                 if speech {
                     // 이 지목의 선택 영역 자체가 텍스트 자리다.
                     match crate::agent_status::attach_text(job_id, selection_bounds(app)) {
-                        Ok(()) => note += " Text area marked: give the text in the chat. Text over a changed image: mark the edit and the text area together.",
+                        Ok(()) => {
+                            if let Ok(mut st) = shared.lock() {
+                                st.speech_job_id = Some(job_id.to_owned());
+                            }
+                            note += " Text area marked: give the text in the chat. Text over a changed image: mark the edit and the text area together.";
+                        }
                         Err(e) => note += &format!(" Text area could not be marked: {e}"),
                     }
                 }
@@ -343,13 +371,58 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
+/// 캐릭터시트 지목: 현재 문서를 인물 입력으로 inbox에 남긴다. 선택 영역이
+/// 있으면 그 영역이 인물 입력이고(inputScope=selection), 없으면 문서
+/// 전체다. 배경·안 보이는 복장·표정 문구는 편집기에 입력창이 없으므로
+/// 채팅으로 에이전트에게 준다. 결과는 새 문서로 열린다.
+fn mark_character(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    let doc = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
+    let shared = state(ctx);
+    let (size, body, head_to_toe, close_ups, expressions) = shared
+        .lock()
+        .map(|st| {
+            (
+                if matches!(st.character_size, 4 | 8 | 16) { st.character_size } else { 16 },
+                if matches!(st.character_body.as_str(), "short" | "regular" | "tall") { st.character_body.clone() } else { "regular".into() },
+                st.character_head_to_toe,
+                st.character_close_ups,
+                st.character_expressions,
+            )
+        })
+        .unwrap_or((16, "regular".into(), false, false, false));
+    let params = serde_json::json!({
+        "agentName": "뮤망이",
+        "panelLanguage": crate::i18n::current().code(),
+        "kind": "character_sheet",
+        "characterSheet": {
+            "size": size,
+            "body": body,
+            "headToToe": head_to_toe,
+            "closeUps": close_ups,
+            "expressions": expressions && close_ups,
+        },
+    });
+    match crate::menus::invoke(app, ctx, "edit.markForAgent", params) {
+        Ok(out) => {
+            if let Ok(mut st) = shared.lock() {
+                st.character_marked_doc = doc;
+                st.character_job_id = out.get("jobId").and_then(serde_json::Value::as_str).map(str::to_owned);
+                st.character_open = false;
+            }
+            app.ui.status = "Character marked. Tell Muse the background, unseen clothing or expressions in the chat, or just ask for the sheet.".into();
+            app.ui.status_error = false;
+        }
+        Err(e) => crate::notices::error(app, e),
+    }
+}
+
 /// 팝업 패널 위에서 굴린 휠이 캔버스까지 스크롤하지 않게, 본문을
 /// 그리기 전에 그 프레임의 휠 이벤트를 걷어낸다. 선택 목록은 팝업
 /// 안에 펼쳐 보여 스크롤 자체가 필요 없다.
 pub fn block_popup_wheel(ctx: &egui::Context) {
     let block = state(ctx)
         .lock()
-        .map(|st| (st.comfy_open || st.reference_open) && st.panel_rect.is_some_and(|r| ctx.pointer_latest_pos().is_some_and(|pos| r.contains(pos))))
+        .map(|st| (st.comfy_open || st.reference_open || st.character_open) && st.panel_rect.is_some_and(|r| ctx.pointer_latest_pos().is_some_and(|pos| r.contains(pos))))
         .unwrap_or(false);
     if block {
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. })));
@@ -382,6 +455,7 @@ fn popup_pos(ctx: &egui::Context, column: egui::Rect, width: f32, height: f32, a
 enum AgentIcon {
     Mark,
     Text,
+    Character,
     Reference,
     Next,
     Comfy,
@@ -415,6 +489,17 @@ fn draw_agent_icon(ui: &egui::Ui, rect: egui::Rect, icon: AgentIcon, color: egui
             let box_rect = egui::Rect::from_center_size(c, egui::vec2(17.0, 13.0));
             painter.rect_stroke(box_rect, 1.0, stroke, egui::StrokeKind::Inside);
             painter.text(c, egui::Align2::CENTER_CENTER, "T", egui::FontId::proportional(11.0), color);
+        }
+        AgentIcon::Character => {
+            // 인물: 머리 원 + 어깨 호.
+            painter.circle_stroke(c + egui::vec2(0.0, -4.5), 3.6, stroke);
+            let points: Vec<egui::Pos2> = (0..=20)
+                .map(|i| {
+                    let a = std::f32::consts::PI + (i as f32 / 20.0) * std::f32::consts::PI;
+                    c + egui::vec2(7.5 * a.cos(), 8.5 + 7.0 * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, stroke));
         }
         AgentIcon::Reference => {
             let box_rect = egui::Rect::from_center_size(c, egui::vec2(17.0, 14.0));
@@ -494,6 +579,9 @@ fn toggle_text_area(app: &mut PhotocraftApp, shared: &Arc<Mutex<StripState>>) {
         .lock()
         .map(|mut st| {
             st.speech_armed = !st.speech_armed;
+            if !st.speech_armed {
+                st.speech_job_id = None;
+            }
             st.speech_armed
         })
         .unwrap_or(false);
@@ -503,7 +591,11 @@ fn toggle_text_area(app: &mut PhotocraftApp, shared: &Arc<Mutex<StripState>>) {
             (Some(job_id), Some(text_bounds))
                 if Some(text_bounds) != last_bounds && matches!(crate::agent_status::job_state(&job_id).as_deref(), Some("marked" | "queued")) =>
             {
-                crate::agent_status::attach_text(&job_id, Some(text_bounds)).is_ok()
+                let ok = crate::agent_status::attach_text(&job_id, Some(text_bounds)).is_ok();
+                if ok && let Ok(mut st) = shared.lock() {
+                    st.speech_job_id = Some(job_id);
+                }
+                ok
             }
             _ => false,
         }
@@ -520,7 +612,7 @@ fn toggle_text_area(app: &mut PhotocraftApp, shared: &Arc<Mutex<StripState>>) {
     app.ui.status_error = false;
 }
 
-/// 일곱 버튼을 기존 아이콘 열 안에 그린다. `column`은 도크가 배치한
+/// 여덟 버튼을 기존 아이콘 열 안에 그린다. `column`은 도크가 배치한
 /// 열 rect, `icons_bottom`은 기존 아이콘들이 끝나는 y, `cell`은 기존
 /// 아이콘 셀 높이다. 열이 펼쳐진 상태(iconic 아님)에서는 열 아래쪽
 /// 왼쪽에 같은 아이콘 폭으로 쌓아 버튼이 사라지지 않게 한다.
@@ -528,39 +620,53 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
     let ctx = ui.ctx().clone();
     let shared = state(&ctx);
     let active = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
-    let marked = {
+    let (marked, character_marked) = {
         let Ok(mut st) = shared.lock() else { return };
         if st.marked_doc.is_some() && st.marked_doc != active {
             st.marked_doc = None;
         }
         // 결과가 레이어로 들어오거나 실패하면 같은 문서에서도 파란
         // 표시를 끈다. marked/queued/working인 동안만 유지한다.
-        if st.marked_doc.is_some() {
+        // Text area와 Character도 같은 규칙이다: Text area는 붙은 작업이
+        // 끝나면 꺼지고(예전에는 speech_armed가 남아 파란 표시가 안
+        // 돌아왔다), Character는 시트 작업이 끝나면 꺼진다.
+        if st.marked_doc.is_some() || st.speech_job_id.is_some() || st.character_job_id.is_some() {
             let due = st.mark_checked_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(700));
             if due {
                 st.mark_checked_at = Some(std::time::Instant::now());
-                if mark_finished(st.last_job_id.as_deref().and_then(crate::agent_status::job_state).as_deref()) {
+                let finished = |job: &Option<String>| mark_finished(job.as_deref().and_then(crate::agent_status::job_state).as_deref());
+                if finished(&st.last_job_id) {
                     st.marked_doc = None;
                     st.last_job_id = None;
                     st.last_job_bounds = None;
                 }
+                if finished(&st.speech_job_id) {
+                    st.speech_armed = false;
+                    st.speech_job_id = None;
+                }
+                if finished(&st.character_job_id) {
+                    st.character_marked_doc = None;
+                    st.character_job_id = None;
+                }
             }
         }
-        st.marked_doc.is_some()
+        (st.marked_doc.is_some(), st.character_job_id.is_some())
     };
-    if marked {
+    if marked || character_marked {
         // 완료를 놓치지 않게 주기적으로 다시 그려 상태를 확인한다.
         ctx.request_repaint_after(std::time::Duration::from_millis(700));
     }
     let has_doc = active.is_some();
-    let (ref_count, reference_open, speech_armed, comfy_open) =
-        shared.lock().map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed, st.comfy_open)).unwrap_or_default();
+    let (ref_count, reference_open, speech_armed, comfy_open, character_open) = shared
+        .lock()
+        .map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed, st.comfy_open, st.character_open))
+        .unwrap_or_default();
 
     let width = if iconic { column.width() } else { 40.0 };
-    // 일곱 셀 높이를 열 안에 다 넣는다. 열 아래로 넘치면 위로 당겨,
+    // 여덟 셀 높이를 열 안에 다 넣는다. 열 아래로 넘치면 위로 당겨,
     // 마지막 Comfy settings 아이콘 밑이 잘리지 않게 한다.
-    let top = if iconic { icons_bottom + 10.0 } else { column.bottom() - cell * 7.0 - 8.0 }.min(column.bottom() - cell * 7.0).max(column.top());
-    let area = egui::Rect::from_min_size(egui::pos2(column.left(), top), egui::vec2(width, cell * 7.0));
+    let top = if iconic { icons_bottom + 10.0 } else { column.bottom() - cell * 8.0 - 8.0 }.min(column.bottom() - cell * 8.0).max(column.top());
+    let area = egui::Rect::from_min_size(egui::pos2(column.left(), top), egui::vec2(width, cell * 8.0));
     if !iconic {
         ui.painter().rect_filled(area, 4.0, ui.visuals().panel_fill);
     }
@@ -571,8 +677,9 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
     let dim = egui::Color32::from_rgb(0x6A, 0x6A, 0x72);
     let mut ref_anchor = area.top();
     let mut comfy_anchor = area.top();
+    let mut character_anchor = area.top();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Center)));
-    // 버튼 사이 간격이 있으면 일곱 셀이 영역을 넘쳐 마지막 아이콘
+    // 버튼 사이 간격이 있으면 여덟 셀이 영역을 넘쳐 마지막 아이콘
     // 밑이 클립에 잘린다. 기존 아이콘 열처럼 붙인다.
     child.spacing_mut().item_spacing = egui::Vec2::ZERO;
     child.set_clip_rect(area.intersect(column));
@@ -626,6 +733,37 @@ Mark the selected area for Muse. Give the instruction in the chat. Click again w
         toggle_text_area(app, &shared);
     }
 
+    // 캐릭터시트: 누르면 선택 패널이 열리고, Mark character로 지목한다.
+    let character_resp = icon_button(&mut child, width, cell, has_doc, character_marked, character_open);
+    draw_agent_icon(
+        &child,
+        character_resp.rect,
+        AgentIcon::Character,
+        if character_marked {
+            egui::Color32::WHITE
+        } else if has_doc {
+            ink
+        } else {
+            dim
+        },
+        0,
+    );
+    register_tip(
+        &ctx,
+        character_resp.rect,
+        "Character\nMake a character sheet (front, three-quarter, side and back) from this person. Select the person first, or the whole document is used. Background, unseen clothing and expressions go in the chat.",
+    );
+    character_anchor = character_resp.rect.top();
+    if character_resp.clicked() && has_doc {
+        if let Ok(mut st) = shared.lock() {
+            st.character_open = !st.character_open;
+            if st.character_open {
+                st.reference_open = false;
+                st.comfy_open = false;
+            }
+        }
+    }
+
     // 참조이미지: 누르면 열 왼쪽으로 image1..image4 네 칸 패널이 열린다.
     let ref_resp = icon_button(&mut child, width, cell, true, false, reference_open);
     draw_agent_icon(&child, ref_resp.rect, AgentIcon::Reference, ink, ref_count);
@@ -637,6 +775,7 @@ Mark the selected area for Muse. Give the instruction in the chat. Click again w
         st.reference_open = !st.reference_open;
         if st.reference_open {
             st.comfy_open = false;
+            st.character_open = false;
         }
     }
 
@@ -660,6 +799,7 @@ Mark the selected area for Muse. Give the instruction in the chat. Click again w
             st.comfy_open = !st.comfy_open;
             if st.comfy_open {
                 st.reference_open = false;
+                st.character_open = false;
             }
         }
     }
@@ -682,11 +822,15 @@ Mark the selected area for Muse. Give the instruction in the chat. Click again w
         crate::links::open(app, &ctx, crate::links::YOUTUBE);
     }
 
-    let (comfy_open, reference_open) = shared.lock().map(|st| (st.comfy_open, st.reference_open)).unwrap_or_default();
-    if comfy_open {
+    let (comfy_open, reference_open, character_open) =
+        shared.lock().map(|st| (st.comfy_open, st.reference_open, st.character_open)).unwrap_or_default();
+    if character_open {
+        show_character_panel(app, &ctx, column, character_anchor);
+    }
+    if comfy_open && !character_open {
         show_comfy_panel(&ctx, column, comfy_anchor);
     }
-    if reference_open && !comfy_open {
+    if reference_open && !comfy_open && !character_open {
         show_reference_panel(app, &ctx, column, ref_anchor);
     } else if let Ok(mut st) = shared.lock() {
         st.reference_rects = [None; 4];
@@ -703,6 +847,7 @@ fn load_comfy_state(shared: &Arc<Mutex<StripState>>) {
     }
     st.comfy_loaded = true;
     st.comfy_model = "ideogram".into();
+    st.comfy_text_encoder = "int8".into();
     st.comfy_sampler = "euler".into();
     st.comfy_scheduler = "default".into();
     st.comfy_steps = 12;
@@ -717,6 +862,11 @@ fn load_comfy_state(shared: &Arc<Mutex<StripState>>) {
     st.comfy_dmd = value.get("dmdLora").and_then(serde_json::Value::as_bool).unwrap_or_else(|| loras.contains(&"dmd"));
     st.comfy_skin = value.get("skinLora").and_then(serde_json::Value::as_bool).unwrap_or_else(|| loras.contains(&"skin"));
     st.comfy_minimax_fast = value.get("minimaxFastLora").and_then(serde_json::Value::as_bool).unwrap_or_else(|| loras.contains(&"minimax-fast"));
+    if let Some(encoder) = value.get("minimaxTextEncoder").and_then(serde_json::Value::as_str)
+        && matches!(encoder, "int8" | "w4a8")
+    {
+        st.comfy_text_encoder = encoder.to_owned();
+    }
     if let Some(sampler) = value.get("sampler").and_then(serde_json::Value::as_str)
         && SAMPLERS.contains(&sampler)
     {
@@ -753,6 +903,58 @@ fn sync_two_step(st: &mut StripState) {
     apply_two_step(&mut steps, &mut before, active);
     st.comfy_steps = steps;
     st.comfy_steps_before = before;
+}
+
+/// 캐릭터시트 선택 패널. 텍스트 입력창은 없다: 배경·안 보이는 복장·
+/// 표정 문구는 채팅으로 에이전트에게 준다.
+fn show_character_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
+    let shared = state(ctx);
+    let width = 300.0;
+    let height = shared.lock().map(|st| st.character_panel_height).unwrap_or(0.0).max(380.0);
+    let pos = popup_pos(ctx, column, width, height, anchor_y);
+    let mut run = false;
+    let area = egui::Area::new(egui::Id::unique("photojanmang-character-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+        popup_frame(ui.style()).show(ui, |ui| {
+            ui.set_width(width - 16.0);
+            ui.label(egui::RichText::new("Character sheet").strong());
+            ui.label(egui::RichText::new("Front, three-quarter, side and back views of this person.").weak().small());
+            if let Ok(mut st) = shared.lock() {
+                if !matches!(st.character_size, 4 | 8 | 16) {
+                    st.character_size = 16;
+                }
+                if !matches!(st.character_body.as_str(), "short" | "regular" | "tall") {
+                    st.character_body = "regular".into();
+                }
+                ui.label("Size");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut st.character_size, 4, "4MP");
+                    ui.selectable_value(&mut st.character_size, 8, "8MP");
+                    ui.selectable_value(&mut st.character_size, 16, "16MP");
+                });
+                ui.label("Body");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut st.character_body, "short".to_owned(), "Short");
+                    ui.selectable_value(&mut st.character_body, "regular".to_owned(), "Regular");
+                    ui.selectable_value(&mut st.character_body, "tall".to_owned(), "Tall");
+                });
+                ui.checkbox(&mut st.character_head_to_toe, "Head to toe");
+                ui.checkbox(&mut st.character_close_ups, "Close-ups");
+                // 표정은 클로즈업 행에서만 의미가 있다.
+                ui.add_enabled(st.character_close_ups, egui::Checkbox::new(&mut st.character_expressions, "Expressions"));
+                ui.label(egui::RichText::new("Background, unseen clothing and expression words go in the chat.").weak().small());
+                if ui.add_sized([width - 32.0, 28.0], egui::Button::new("Mark character")).clicked() {
+                    run = true;
+                }
+            }
+        });
+    });
+    if let Ok(mut st) = shared.lock() {
+        st.panel_rect = Some(area.response.rect);
+        st.character_panel_height = area.response.rect.height();
+    }
+    if run {
+        mark_character(app, ctx);
+    }
 }
 
 fn show_comfy_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
@@ -816,12 +1018,36 @@ fn show_comfy_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
                     });
                 }
 
+                // MiniMax 텍스트 인코더. Ideogram에서는 쓰이지 않으므로
+                // MiniMax 전용임을 드러낸다 (선택 자체는 미리 해 둘 수 있다).
+                ui.label("MiniMax text encoder");
+                let encoder_label = if st.comfy_text_encoder == "w4a8" { "w4a8 (faster)" } else { "int8 (default)" };
+                if ui.add_sized([width - 32.0, 24.0], egui::Button::new(format!("{encoder_label}  ▼"))).clicked() {
+                    st.encoder_list_open = !st.encoder_list_open;
+                    st.sampler_list_open = false;
+                    st.scheduler_list_open = false;
+                }
+                if st.encoder_list_open {
+                    ui.indent("photojanmang-encoder-list", |ui| {
+                        for (value, label) in [("int8", "int8 (default)"), ("w4a8", "w4a8 (faster)")] {
+                            if ui.selectable_label(st.comfy_text_encoder == value, label).clicked() {
+                                st.comfy_text_encoder = value.to_owned();
+                                st.encoder_list_open = false;
+                            }
+                        }
+                    });
+                }
+                if st.comfy_model != "minimax" {
+                    ui.label(egui::RichText::new("MiniMax only: used when Model is MiniMax.").weak().small());
+                }
+
                 // Sampler·Scheduler도 팝업 드롭다운 대신 패널 안에 펼쳐
                 // 고른다. 드롭다운 스크롤이 캔버스까지 같이 스크롤됐다.
                 ui.label("Sampler");
                 if ui.add_sized([width - 32.0, 24.0], egui::Button::new(format!("{}  ▼", sampler_label(&st.comfy_sampler)))).clicked() {
                     st.sampler_list_open = !st.sampler_list_open;
                     st.scheduler_list_open = false;
+                    st.encoder_list_open = false;
                 }
                 if st.sampler_list_open {
                     ui.indent("photojanmang-sampler-list", |ui| {
@@ -837,6 +1063,7 @@ fn show_comfy_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
                 if ui.add_sized([width - 32.0, 24.0], egui::Button::new(format!("{}  ▼", scheduler_label(&st.comfy_scheduler)))).clicked() {
                     st.scheduler_list_open = !st.scheduler_list_open;
                     st.sampler_list_open = false;
+                    st.encoder_list_open = false;
                 }
                 if st.scheduler_list_open {
                     ui.indent("photojanmang-scheduler-list", |ui| {
@@ -869,6 +1096,7 @@ fn show_comfy_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
                         "skinLora": st.comfy_skin,
                         "minimaxFastLora": st.comfy_minimax_fast,
                         "loras": loras,
+                        "minimaxTextEncoder": st.comfy_text_encoder,
                         "sampler": st.comfy_sampler,
                         "scheduler": st.comfy_scheduler,
                         "steps": st.comfy_steps,
@@ -877,6 +1105,7 @@ fn show_comfy_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
                     let _ = crate::agent_status::save_comfy_settings(&value);
                     st.comfy_open = false;
                     st.lora_list_open = false;
+                    st.encoder_list_open = false;
                     st.sampler_list_open = false;
                     st.scheduler_list_open = false;
                 }

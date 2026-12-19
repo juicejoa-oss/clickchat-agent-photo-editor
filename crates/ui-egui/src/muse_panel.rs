@@ -283,8 +283,12 @@ pub fn auto_import(app: &mut crate::PhotocraftApp, ctx: &egui::Context) {
     if !has_done {
         return;
     }
-    if crate::menus::invoke(app, ctx, "edit.importAgentResult", serde_json::json!({})).is_ok() {
-        app.ui.status = crate::i18n::t2("Muse result applied. Ctrl+Z to undo.", "뮤즈 결과를 적용했어요. Ctrl+Z로 되돌릴 수 있어요.").into();
+    if let Ok(out) = crate::menus::invoke(app, ctx, "edit.importAgentResult", serde_json::json!({})) {
+        app.ui.status = if out.get("kind").and_then(serde_json::Value::as_str) == Some("character_sheet") {
+            "Character sheet opened as a new document.".into()
+        } else {
+            crate::i18n::t2("Muse result applied. Ctrl+Z to undo.", "뮤즈 결과를 적용했어요. Ctrl+Z로 되돌릴 수 있어요.").into()
+        };
         app.ui.status_error = false;
     }
 }
