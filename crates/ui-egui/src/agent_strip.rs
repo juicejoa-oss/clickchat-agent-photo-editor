@@ -111,6 +111,8 @@ struct StripState {
     character_job_id: Option<String>,
     character_panel_height: f32,
     comfy_open: bool,
+    bridge_open: bool,
+    bridge_panel_height: f32,
     comfy_loaded: bool,
     comfy_model: String,
     comfy_dmd: bool,
@@ -422,7 +424,10 @@ fn mark_character(app: &mut PhotocraftApp, ctx: &egui::Context) {
 pub fn block_popup_wheel(ctx: &egui::Context) {
     let block = state(ctx)
         .lock()
-        .map(|st| (st.comfy_open || st.reference_open || st.character_open) && st.panel_rect.is_some_and(|r| ctx.pointer_latest_pos().is_some_and(|pos| r.contains(pos))))
+        .map(|st| {
+            (st.comfy_open || st.reference_open || st.character_open)
+                && st.panel_rect.is_some_and(|r| ctx.pointer_latest_pos().is_some_and(|pos| r.contains(pos)))
+        })
         .unwrap_or(false);
     if block {
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. })));
@@ -459,6 +464,7 @@ enum AgentIcon {
     Reference,
     Next,
     Comfy,
+    Connect,
     KoFi,
     YouTube,
 }
@@ -537,6 +543,21 @@ fn draw_agent_icon(ui: &egui::Ui, rect: egui::Rect, icon: AgentIcon, color: egui
                 painter.circle_filled(egui::pos2(c.x + knob, y), 2.4, color);
             }
         }
+        AgentIcon::Connect => {
+            // 연결: 두 노드를 잇는 선. ref_count는 상태점이다
+            // (1=연결됨 초록, 2=브릿지 오류 빨강, 0=대기 회색).
+            let a = c + egui::vec2(-7.0, 6.0);
+            let b = c + egui::vec2(7.0, -6.0);
+            painter.line_segment([a, b], stroke);
+            painter.circle_stroke(a, 3.4, stroke);
+            painter.circle_stroke(b, 3.4, stroke);
+            let dot = match ref_count {
+                1 => egui::Color32::from_rgb(0x35, 0xC7, 0x59),
+                2 => egui::Color32::from_rgb(0xE6, 0x21, 0x17),
+                _ => egui::Color32::from_rgb(0x8A, 0x8A, 0x94),
+            };
+            painter.circle_filled(rect.right_top() + egui::vec2(-7.0, 7.0), 3.5, dot);
+        }
         AgentIcon::KoFi => {
             // 파란 바탕에 흰 컵: 컵 몸통 + 손잡이 + 받침.
             let cup = egui::Rect::from_center_size(c + egui::vec2(-1.5, -1.0), egui::vec2(11.0, 9.0));
@@ -612,11 +633,13 @@ fn toggle_text_area(app: &mut PhotocraftApp, shared: &Arc<Mutex<StripState>>) {
     app.ui.status_error = false;
 }
 
-/// 여덟 버튼을 기존 아이콘 열 안에 그린다. `column`은 도크가 배치한
+/// 아홉 버튼을 기존 아이콘 열 안에 그린다. `column`은 도크가 배치한
 /// 열 rect, `icons_bottom`은 기존 아이콘들이 끝나는 y, `cell`은 기존
 /// 아이콘 셀 높이다. 열이 펼쳐진 상태(iconic 아님)에서는 열 아래쪽
 /// 왼쪽에 같은 아이콘 폭으로 쌓아 버튼이 사라지지 않게 한다.
 pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::Rect, icons_bottom: f32, cell: f32, iconic: bool) {
+    // 브릿지 서버는 편집기와 함께 뜬다 (127.0.0.1 전용). 한 번만 시작한다.
+    crate::agent_bridge::ensure_started();
     let ctx = ui.ctx().clone();
     let shared = state(&ctx);
     let active = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
@@ -657,16 +680,16 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
         ctx.request_repaint_after(std::time::Duration::from_millis(700));
     }
     let has_doc = active.is_some();
-    let (ref_count, reference_open, speech_armed, comfy_open, character_open) = shared
+    let (ref_count, reference_open, speech_armed, comfy_open, character_open, bridge_open) = shared
         .lock()
-        .map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed, st.comfy_open, st.character_open))
+        .map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed, st.comfy_open, st.character_open, st.bridge_open))
         .unwrap_or_default();
 
     let width = if iconic { column.width() } else { 40.0 };
-    // 여덟 셀 높이를 열 안에 다 넣는다. 열 아래로 넘치면 위로 당겨,
-    // 마지막 Comfy settings 아이콘 밑이 잘리지 않게 한다.
-    let top = if iconic { icons_bottom + 10.0 } else { column.bottom() - cell * 8.0 - 8.0 }.min(column.bottom() - cell * 8.0).max(column.top());
-    let area = egui::Rect::from_min_size(egui::pos2(column.left(), top), egui::vec2(width, cell * 8.0));
+    // 아홉 셀 높이를 열 안에 다 넣는다. 열 아래로 넘치면 위로 당겨,
+    // 마지막 아이콘 밑이 잘리지 않게 한다.
+    let top = if iconic { icons_bottom + 10.0 } else { column.bottom() - cell * 9.0 - 8.0 }.min(column.bottom() - cell * 9.0).max(column.top());
+    let area = egui::Rect::from_min_size(egui::pos2(column.left(), top), egui::vec2(width, cell * 9.0));
     if !iconic {
         ui.painter().rect_filled(area, 4.0, ui.visuals().panel_fill);
     }
@@ -678,8 +701,9 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
     let mut ref_anchor = area.top();
     let mut comfy_anchor = area.top();
     let mut character_anchor = area.top();
+    let mut bridge_anchor = area.top();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Center)));
-    // 버튼 사이 간격이 있으면 여덟 셀이 영역을 넘쳐 마지막 아이콘
+    // 버튼 사이 간격이 있으면 아홉 셀이 영역을 넘쳐 마지막 아이콘
     // 밑이 클립에 잘린다. 기존 아이콘 열처럼 붙인다.
     child.spacing_mut().item_spacing = egui::Vec2::ZERO;
     child.set_clip_rect(area.intersect(column));
@@ -760,6 +784,7 @@ Mark the selected area for Muse. Give the instruction in the chat. Click again w
             if st.character_open {
                 st.reference_open = false;
                 st.comfy_open = false;
+                st.bridge_open = false;
             }
         }
     }
@@ -800,7 +825,36 @@ Mark the selected area for Muse. Give the instruction in the chat. Click again w
             if st.comfy_open {
                 st.reference_open = false;
                 st.character_open = false;
+                st.bridge_open = false;
             }
+        }
+    }
+
+    // Agent connect: 숫자 페어링 패널. 연결 상태점이 같이 보인다.
+    let bridge = crate::agent_bridge::snapshot();
+    let bridge_status = if bridge.error.is_some() {
+        2
+    } else if bridge.agent_name.is_some() {
+        1
+    } else {
+        0
+    };
+    let connect_resp = icon_button(&mut child, width, cell, true, false, bridge_open);
+    draw_agent_icon(&child, connect_resp.rect, AgentIcon::Connect, ink, bridge_status);
+    register_tip(
+        &ctx,
+        connect_resp.rect,
+        "Agent connect\nPair an agent with a 6-digit code. The agent can then see marked jobs, claim them and send results back.",
+    );
+    bridge_anchor = connect_resp.rect.top();
+    if connect_resp.clicked()
+        && let Ok(mut st) = shared.lock()
+    {
+        st.bridge_open = !st.bridge_open;
+        if st.bridge_open {
+            st.reference_open = false;
+            st.comfy_open = false;
+            st.character_open = false;
         }
     }
 
@@ -822,15 +876,18 @@ Mark the selected area for Muse. Give the instruction in the chat. Click again w
         crate::links::open(app, &ctx, crate::links::YOUTUBE);
     }
 
-    let (comfy_open, reference_open, character_open) =
-        shared.lock().map(|st| (st.comfy_open, st.reference_open, st.character_open)).unwrap_or_default();
-    if character_open {
+    let (comfy_open, reference_open, character_open, bridge_open) =
+        shared.lock().map(|st| (st.comfy_open, st.reference_open, st.character_open, st.bridge_open)).unwrap_or_default();
+    if bridge_open {
+        show_bridge_panel(&ctx, column, bridge_anchor);
+    }
+    if character_open && !bridge_open {
         show_character_panel(app, &ctx, column, character_anchor);
     }
-    if comfy_open && !character_open {
+    if comfy_open && !character_open && !bridge_open {
         show_comfy_panel(&ctx, column, comfy_anchor);
     }
-    if reference_open && !comfy_open && !character_open {
+    if reference_open && !comfy_open && !character_open && !bridge_open {
         show_reference_panel(app, &ctx, column, ref_anchor);
     } else if let Ok(mut st) = shared.lock() {
         st.reference_rects = [None; 4];
@@ -903,6 +960,72 @@ fn sync_two_step(st: &mut StripState) {
     apply_two_step(&mut steps, &mut before, active);
     st.comfy_steps = steps;
     st.comfy_steps_before = before;
+}
+
+/// Agent connect 패널: 6자리 페어링 코드와 연결 상태.
+/// 코드는 10분 유효하고 한 번 쓰면 새 코드로 바뀐다.
+fn show_bridge_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
+    let shared = state(ctx);
+    let width = 300.0;
+    let height = shared.lock().map(|st| st.bridge_panel_height).unwrap_or(0.0).max(360.0);
+    let pos = popup_pos(ctx, column, width, height, anchor_y);
+    let bridge = crate::agent_bridge::snapshot();
+    // 코드 만료 카운트다운과 연결 상태가 살아 있게 다시 그린다.
+    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let mut new_code = false;
+    let mut disconnect = false;
+    let area = egui::Area::new(egui::Id::unique("photojanmang-bridge-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+        popup_frame(ui.style()).show(ui, |ui| {
+            ui.set_width(width - 16.0);
+            ui.label(egui::RichText::new("Agent connect").strong());
+            if let Some(error) = &bridge.error {
+                ui.label(egui::RichText::new(error).color(egui::Color32::from_rgb(0xFF, 0x8A, 0x7A)).small());
+            } else if bridge.listening {
+                ui.label(egui::RichText::new(format!("Bridge listening on 127.0.0.1:{}", bridge.port)).weak().small());
+            } else {
+                ui.label(egui::RichText::new("Bridge starting...").weak().small());
+            }
+            ui.add_space(6.0);
+            match &bridge.agent_name {
+                Some(name) => {
+                    ui.label(egui::RichText::new(format!("Connected: {name}")).color(egui::Color32::from_rgb(0x35, 0xC7, 0x59)).strong());
+                    if ui.button("Disconnect").clicked() {
+                        disconnect = true;
+                    }
+                    ui.label(egui::RichText::new("Pair another agent with the code below. It replaces this connection.").weak().small());
+                }
+                None => {
+                    ui.label("Not connected yet.");
+                }
+            }
+            ui.add_space(8.0);
+            ui.label("Pairing code");
+            let spaced: Vec<String> = bridge.pair_code.chars().map(|c| c.to_string()).collect();
+            ui.label(egui::RichText::new(spaced.join(" ")).monospace().size(34.0).strong());
+            let remain_s = bridge.pair_expires_at_ms.saturating_sub(now_ms) / 1000;
+            ui.label(egui::RichText::new(format!("Give this code to your agent. It works once and expires in {}:{:02}.", remain_s / 60, remain_s % 60)).weak().small());
+            if ui.button("New code").clicked() {
+                new_code = true;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("After pairing, the agent can see marked jobs, claim them, report progress and send results back. The bridge only listens on this computer.")
+                    .weak()
+                    .small(),
+            );
+        });
+    });
+    if let Ok(mut st) = shared.lock() {
+        st.panel_rect = Some(area.response.rect);
+        st.bridge_panel_height = area.response.rect.height();
+    }
+    if new_code {
+        crate::agent_bridge::new_code();
+    }
+    if disconnect {
+        crate::agent_bridge::disconnect();
+    }
 }
 
 /// 캐릭터시트 선택 패널. 텍스트 입력창은 없다: 배경·안 보이는 복장·

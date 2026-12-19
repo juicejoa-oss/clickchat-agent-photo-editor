@@ -157,6 +157,9 @@ impl PhotocraftApp {
 
     /// Shared UI body.
     pub fn ui_frame(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // 에이전트 브릿지(숫자 페어링)는 편집기와 함께 뜬다. 홈 화면이나
+        // 미니창에서도 연결이 살아 있게 프레임마다 한 번 확인한다.
+        crate::agent_bridge::ensure_started();
         let ctx = ui.ctx().clone();
         #[cfg(target_os = "windows")]
         {

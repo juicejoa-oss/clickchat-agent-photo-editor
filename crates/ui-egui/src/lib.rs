@@ -44,6 +44,30 @@ pub mod update_file_claims;
 mod gpu_tests {
     mod full_res_preview;
 }
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agent_bridge;
+#[cfg(target_arch = "wasm32")]
+pub mod agent_bridge {
+    //! Web build stub: the bridge server is a desktop-only listener.
+    #[derive(Clone, Debug, Default)]
+    pub struct BridgeSnapshot {
+        pub listening: bool,
+        pub port: u16,
+        pub pair_code: String,
+        pub pair_expires_at_ms: u64,
+        pub agent_name: Option<String>,
+        pub agent_id: Option<String>,
+        pub paired_at_ms: u64,
+        pub last_seen_at_ms: u64,
+        pub error: Option<String>,
+    }
+    pub fn ensure_started() {}
+    pub fn snapshot() -> BridgeSnapshot {
+        BridgeSnapshot { port: 8792, error: Some("Agent bridge is available in the desktop app.".into()), ..Default::default() }
+    }
+    pub fn new_code() {}
+    pub fn disconnect() {}
+}
 pub mod agent_status;
 pub mod agent_strip;
 pub mod ai_queue_ui;

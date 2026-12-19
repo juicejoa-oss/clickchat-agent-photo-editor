@@ -67,6 +67,9 @@ craft = { workspace = true, features = ["dialogs", "update", "automation-agents"
 rayon = { workspace = true }
 # 딸각 뮤즈 채팅 패널이 로컬 Muse 브리지와 HTTP로 통신한다 (engine-core와 같은 버전).
 ureq = { version = "3.5", default-features = false }
+# PhotoJanMang agent bridge: pairing codes/tokens and token hashing.
+getrandom = { workspace = true }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 # Safe native UI-language APIs (Windows/macOS); no subprocess or web dependency.
 sys-locale = "=0.3.2"
 
@@ -74,8 +77,6 @@ sys-locale = "=0.3.2"
 # symbol (`i18n::decimal_separator`, a registry read): the safe binding the desktop app already
 # uses, pinned to the same version.
 [target.'cfg(target_os = "windows")'.dependencies]
-# The update editors must derive the same lease names across builds. Already in Cargo.lock.
-blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel", "dxgi", "advapi", "user"] }
 # Share window on Windows (`dialogs/export_dialog.rs`, `share`). Pinned like winsafe above.
 robius-share = "=0.3.0"

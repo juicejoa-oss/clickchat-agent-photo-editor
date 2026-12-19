@@ -194,7 +194,7 @@ pub fn list_jobs() -> Vec<AgentJobStatus> {
     list_jobs_in(&exchange)
 }
 
-fn list_jobs_in(exchange: &std::path::Path) -> Vec<AgentJobStatus> {
+pub(crate) fn list_jobs_in(exchange: &std::path::Path) -> Vec<AgentJobStatus> {
     let mut jobs = Vec::new();
     let Ok(entries) = std::fs::read_dir(exchange.join("inbox")) else { return jobs };
     for entry in entries.flatten() {
@@ -368,9 +368,16 @@ pub fn save_comfy_settings(value: &Value) -> Result<(), String> {
 /// 스크립트가 status.json에만 done/failed를 쓰고 job.json은 아직
 /// working인 순간에도 완료로 읽혀야 Mark 표시가 제때 돌아온다.
 pub fn job_state(job_id: &str) -> Option<String> {
-    let dir = job_dir(job_id)?;
-    let job = read_json(&dir.join("job.json"))?;
     let exchange = photocraft_engine::ai_queue::exchange_dir()?;
+    job_state_in(&exchange, job_id)
+}
+
+pub(crate) fn job_state_in(exchange: &std::path::Path, job_id: &str) -> Option<String> {
+    if job_id.is_empty() || job_id.len() > 120 || !job_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    let dir = exchange.join("inbox").join(job_id);
+    let job = read_json(&dir.join("job.json"))?;
     let output_dir = exchange.join("output").join(job_id);
     let inbox_status = read_json(&dir.join("status.json"));
     let output_status = read_json(&output_dir.join("status.json"));
