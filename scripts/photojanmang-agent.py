@@ -85,7 +85,7 @@ MODELS = {
     "minimax_model": "minimax_h3_image_pruned_int8_convrot.safetensors",
     "minimax_clip": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
     # Comfy settings에서 고르는 MiniMax 텍스트 인코더 w4a8 (더 빠름).
-    "minimax_clip_w4a8": "qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors",
+    "minimax_clip_w4a8": r"minimax\qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors",
     "minimax_vae": "ostris_h3_image_vae_fp16.safetensors",
     # 캐릭터시트 워크플로(AusBoss) 기본 VAE. 편집 경로의 Ostris VAE와 다르다.
     "minimax_character_vae": "minimax_h3_image_vae_fp16.safetensors",

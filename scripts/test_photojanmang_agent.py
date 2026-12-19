@@ -132,7 +132,7 @@ class CharacterSheetTest(unittest.TestCase):
                          agent.CHARACTER_FAST_SIGMAS)
         self.assertEqual(lora_names(graph), [agent.MODELS["minimax_fast_lora"]])
         self.assertEqual(nodes(graph, "CLIPLoader")[0]["inputs"]["clip_name"],
-                         "qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors")
+                         r"minimax\qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors")
         self.assert_no_dangling(graph)
 
     def test_character_graph_closeups_and_expressions(self):
@@ -154,12 +154,12 @@ class CharacterSheetTest(unittest.TestCase):
         self.assertEqual(agent.minimax_clip_name("int8"),
                          "qwen3vl_32b_minimax_h3_int8_convrot.safetensors")
         self.assertEqual(agent.minimax_clip_name("w4a8"),
-                         "qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors")
+                         r"minimax\qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors")
         self.assertEqual(agent.minimax_clip_name("bogus"),
                          agent.minimax_clip_name("int8"))
         graph = agent.minimax_graph("p", "i.png", 1, text_encoder="w4a8")
         self.assertEqual(nodes(graph, "CLIPLoader")[0]["inputs"]["clip_name"],
-                         "qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors")
+                         r"minimax\qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors")
 
 
 if __name__ == "__main__":
