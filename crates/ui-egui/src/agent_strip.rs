@@ -791,7 +791,7 @@ Mark the selected area for Muse. Give the instruction in the chat. Click again w
     register_tip(
         &ctx,
         character_resp.rect,
-        "Character\nMake a character sheet (front, three-quarter, side and back) from this person. Select the person first, or the whole document is used. Background, unseen clothing and expressions go in the chat.",
+        "Character\nMake a character sheet (front, three-quarter, side and back) from this person. Select the person first, or the whole document is used. Background, unseen clothing and expressions go in the chat. While marked, open this panel to clear the mark.",
     );
     character_anchor = character_resp.rect.top();
     if character_resp.clicked() && has_doc {
@@ -1082,6 +1082,15 @@ fn show_character_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
     let height = shared.lock().map(|st| st.character_panel_height).unwrap_or(0.0).max(380.0);
     let pos = popup_pos(ctx, column, width, height, anchor_y);
     let mut run = false;
+    let mut clear = false;
+    // 아직 에이전트가 안 집어간 캐릭터 지목이 있으면 버튼이 해제로
+    // 바뀐다. Mark 재클릭 해제와 같은 규칙이다: 지시 전에 스스로
+    // 취소할 수 있어야 한다 (v0.3.15 실기 지적).
+    let pending_character = shared
+        .lock()
+        .ok()
+        .and_then(|st| st.character_job_id.clone())
+        .filter(|job_id| crate::agent_status::job_state(job_id).as_deref() == Some("marked"));
     let area = egui::Area::new(egui::Id::unique("photojanmang-character-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         popup_frame(ui.style()).show(ui, |ui| {
             ui.set_width(width - 16.0);
@@ -1116,7 +1125,12 @@ fn show_character_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
                 }
                 ui.add_enabled(st.character_close_ups, egui::Checkbox::new(&mut st.character_expressions, "Expressions"));
                 ui.label(egui::RichText::new("Background, unseen clothing and expression words go in the chat.").weak().small());
-                if ui.add_sized([width - 32.0, 28.0], egui::Button::new("Mark character")).clicked() {
+                if pending_character.is_some() {
+                    if ui.add_sized([width - 32.0, 28.0], egui::Button::new("Clear character mark")).clicked() {
+                        clear = true;
+                    }
+                    ui.label(egui::RichText::new("Character marked. Clear it here before giving the instruction, or tell Muse in the chat.").weak().small());
+                } else if ui.add_sized([width - 32.0, 28.0], egui::Button::new("Mark character")).clicked() {
                     run = true;
                 }
             }
@@ -1126,7 +1140,18 @@ fn show_character_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
         st.panel_rect = Some(area.response.rect);
         st.character_panel_height = area.response.rect.height();
     }
-    if run {
+    if clear {
+        if let Some(job_id) = pending_character {
+            let _ = crate::agent_status::request_cancel(&job_id);
+        }
+        if let Ok(mut st) = shared.lock() {
+            st.character_marked_doc = None;
+            st.character_job_id = None;
+            st.character_open = false;
+        }
+        app.ui.status = "Character mark cleared.".into();
+        app.ui.status_error = false;
+    } else if run {
         mark_character(app, ctx);
     }
 }

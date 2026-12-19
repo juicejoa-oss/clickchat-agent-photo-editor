@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """photojanmang-agent.py 그래프 생성 테스트 (ComfyUI 없이 돈다)."""
 import importlib.util
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -158,6 +160,27 @@ class CharacterSheetTest(unittest.TestCase):
                 {"id": "mark-1", "imageBackend": "agent"},
                 "make it", "label", 1, None)
         self.assertIn("Agent image", str(caught.exception))
+
+    def test_claim_only_queues_marked_and_retry_jobs(self):
+        # 지시를 받은 순간 claim하면 편집기 파란 체크가 풀린다.
+        # 재처리(imported) 지시도 queued로 바뀌어 대기열에 보인다.
+        with tempfile.TemporaryDirectory() as tmp:
+            exchange = Path(tmp)
+            for job_id, state in (("mark-1", "marked"), ("mark-2", "imported")):
+                job_dir = exchange / "inbox" / job_id
+                job_dir.mkdir(parents=True)
+                meta = {"id": job_id, "state": state, "attempt": 1,
+                        "documentName": "a.png"}
+                (job_dir / "job.json").write_text(json.dumps(meta))
+                out = agent.claim_only(exchange, job_dir, meta)
+                self.assertEqual(out["state"], "queued")
+                job = json.loads((job_dir / "job.json").read_text())
+                self.assertEqual(job["state"], "queued")
+                for status_path in (job_dir / "status.json",
+                                    exchange / "output" / job_id / "status.json"):
+                    status = json.loads(status_path.read_text())
+                    self.assertEqual(status["state"], "queued")
+                    self.assertIn("Claimed by", status["message"])
 
     def test_minimax_text_encoder_selection(self):
         self.assertEqual(agent.minimax_clip_name("int8"),

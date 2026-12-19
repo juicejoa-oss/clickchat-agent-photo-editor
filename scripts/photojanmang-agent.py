@@ -184,6 +184,35 @@ class Status:
             self.write()
 
 
+def claim_only(exchange, job_dir, meta, agent_name="일먕이"):
+    """지시를 받은 순간 작업을 집어간다 (생성은 하지 않는다).
+
+    편집기 파란 체크는 queued/working이 기록되는 순간 풀린다. 에이전트가
+    참조 확인·프롬프트 준비로 몇 분을 쓰는 동안 체크가 남아 있으면
+    사용자는 명령이 안 간 것으로 읽으므로, 채팅 지시를 받으면 다른
+    확인보다 먼저 이것부터 실행한다. 재처리 지시(done/imported/failed)도
+    같은 방식으로 queued로 바꿔 대기열에 보이게 한다.
+    """
+    job_id = meta["id"]
+    if (job_dir / "cancel.json").is_file():
+        raise JobError(f"job {job_id} was cancelled")
+    state = meta.get("state", "marked")
+    if state not in ("marked", "queued", "working", "done", "imported", "failed"):
+        raise JobError(f"job {job_id} is '{state}' and cannot be claimed")
+    now = now_ms()
+    meta = dict(meta)
+    meta.update({"state": "queued", "claimedAtMs": now,
+                 "claimedByName": agent_name, "error": None})
+    write_json_atomic(job_dir / "job.json", meta)
+    out_dir = exchange / "output" / job_id
+    Status(out_dir, job_id,
+           {"sourceJobId": job_id,
+            "documentName": meta.get("documentName", ""),
+            "stage": f"Claimed by {agent_name}"},
+           mirrors=[job_dir / "status.json"])
+    return {"jobId": job_id, "state": "queued", "claimedAtMs": now}
+
+
 # ── ComfyUI 통신 ─────────────────────────────────────────────────────────────
 
 def node(cls, **inputs):
@@ -1560,7 +1589,7 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
         state = fresh.get("state", "marked")
         # 잠금을 우리가 잡았으므로 state가 working으로 남아 있으면 죽은
         # 처리가 남긴 것이다. 다시 집어가는 것이 복구다.
-        if not retry and state not in ("marked", "working"):
+        if not retry and state not in ("marked", "queued", "working"):
             raise JobError(
                 f"job {job_id} is already '{state}'; the same mark is not "
                 "processed twice. Use --retry for another candidate.")
@@ -1900,6 +1929,12 @@ def main():
                     help="mark id; repeat to pair with --prompt. Default: oldest marked")
     ap.add_argument("--seed", type=int, default=None,
                     help="default 42; for --retry, previous seed + attempt")
+    ap.add_argument("--claim", action="store_true",
+                    help="claim only: mark the job queued so the editor "
+                         "clears its blue check, without generating. Run "
+                         "this first when a chat instruction arrives")
+    ap.add_argument("--agent-name", default="일먕이",
+                    help="agent name recorded on claim")
     ap.add_argument("--retry", action="store_true",
                     help="draw another candidate for a finished/failed mark with a new seed")
     ap.add_argument("--retry-file", default="",
@@ -1962,6 +1997,40 @@ def main():
                     meta["error"] = None
                     write_json_atomic(job_dir / "job.json", meta)
 
+    if args.claim:
+        if args.job:
+            selected = []
+            for job_id in args.job:
+                if job_id not in by_id:
+                    print(json.dumps({"jobId": job_id, "state": "failed",
+                                      "error": "no such mark"}, ensure_ascii=False))
+                    return 1
+                selected.append(by_id[job_id])
+        elif args.retry:
+            done = [j for j in jobs if j[1].get("state") in
+                    ("done", "imported", "failed")]
+            selected = done[-1:]
+        else:
+            selected = [j for j in jobs if j[1].get("state") in
+                        ("marked", "queued")]
+            # 지시 하나에 지목 하나가 기본이다. 여러 지목을 한 번에
+            # 지시받았으면 --job을 반복해 명시한다.
+            selected = selected[:max(len(prompts), 1)]
+        if not selected:
+            print("no marked job to claim")
+            return 1
+        failures = 0
+        for job_dir, meta in selected:
+            try:
+                print(json.dumps(claim_only(exchange, job_dir, meta,
+                                            args.agent_name),
+                                 ensure_ascii=False))
+            except JobError as e:
+                failures += 1
+                print(json.dumps({"jobId": meta["id"], "state": "failed",
+                                  "error": str(e)}, ensure_ascii=False))
+        return 1 if failures else 0
+
     # 지시 짝 맞추기: 명시한 job 순서, 아니면 오래된 지목부터 지시 순서대로.
     if args.job:
         selected = []
@@ -1972,10 +2041,14 @@ def main():
                 return 1
             selected.append(by_id[job_id])
     elif args.retry:
-        done = [j for j in jobs if j[1].get("state") in ("done", "imported", "failed")]
+        # claim으로 queued가 된 재처리 작업도 집어간다 (attempt가 있으면
+        # 이전 시도가 있던 작업이다).
+        done = [j for j in jobs if j[1].get("state") in ("done", "imported", "failed")
+                or (j[1].get("state") == "queued" and j[1].get("attempt"))]
         selected = done[-1:]  # 가장 최근에 끝난 지목의 다른 후보
     else:
-        selected = [j for j in jobs if j[1].get("state") == "marked"]
+        # claim 직후 queued 상태로 처리 단계에 들어온다.
+        selected = [j for j in jobs if j[1].get("state") in ("marked", "queued")]
     if not selected:
         print("no marked job" if not args.retry else "no finished job to retry")
         return 1

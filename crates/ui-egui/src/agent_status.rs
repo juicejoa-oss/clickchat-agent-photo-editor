@@ -149,9 +149,10 @@ pub fn merge_status_cancel(job: &Value, status: Option<&Value>, result: Option<&
         retry_requested,
         cancel_requested,
     };
+    let status_state = status.and_then(|status| str_field(status, "state"));
     if let Some(status) = status {
-        if let Some(state) = str_field(status, "state") {
-            out.state = state;
+        if let Some(state) = &status_state {
+            out.state = state.clone();
         }
         if let Some(p) = percent_field(status) {
             out.progress_percent = Some(p);
@@ -173,13 +174,21 @@ pub fn merge_status_cancel(job: &Value, status: Option<&Value>, result: Option<&
         }
         out.updated_at_ms = out.updated_at_ms.max(u64_field(status, "updatedAtMs"));
     }
-    // 결과가 도착했는데 상태가 아직 working이면 완료로 본다. 가져간 뒤에는
-    // result.json의 state가 imported로 바뀐다 (엔진 import가 쓴다).
+    // 재처리 중에는 이전 시도 result.json이 imported/done으로 남아 있다.
+    // 그 옛 결과가 지금 queued/working 상태를 덮으면 편집기가 활성
+    // 작업이 없다고 보고 다시 그리지 않아, 새 결과가 done이 돼도
+    // 가져오기가 멈춘다 (v0.3.16 실기: 재시도 3차 결과가 안 들어옴).
+    // 활성 상태는 결과 파일보다 우선하고, 결과가 새로 도착하면
+    // 스크립트/브릿지가 status를 done으로 바꿔 그때 완료로 읽힌다.
     if let Some(result) = result {
-        match str_field(result, "state").as_deref() {
-            Some("imported") => out.state = "imported".into(),
-            Some("done") if out.state != "failed" => out.state = "done".into(),
-            _ => {}
+        // status.json이 활성 상태를 말할 때만 옛 결과를 무시한다.
+        // status가 없는 옛 스크립트는 result.json이 완료 신호다.
+        if !matches!(status_state.as_deref(), Some("queued" | "working")) {
+            match str_field(result, "state").as_deref() {
+                Some("imported") => out.state = "imported".into(),
+                Some("done") if out.state != "failed" => out.state = "done".into(),
+                _ => {}
+            }
         }
         if out.document_name.is_empty() {
             out.document_name = str_field(result, "documentName").unwrap_or_default();
@@ -490,6 +499,23 @@ mod tests {
         assert!(merged.error.is_some(), "이유 없는 실패도 빈칸으로 보이지 않는다");
         let done = serde_json::json!({"id": "mark-2", "state": "done"});
         assert_eq!(merge_status(&done, None, None, false).percent(), 100.0);
+    }
+
+    #[test]
+    fn retry_working_status_wins_over_previous_imported_result() {
+        // 재처리 중 이전 시도 result.json은 imported로 남아 있다.
+        // 그게 working을 덮으면 활성 작업이 사라져 새 결과 가져오기가 멈춘다.
+        let job = serde_json::json!({"id": "mark-3", "state": "working"});
+        let status = serde_json::json!({"state": "working", "progressPercent": 40, "updatedAtMs": 200});
+        let previous = serde_json::json!({"state": "imported", "createdAtMs": 100});
+        assert_eq!(merge_status(&job, Some(&status), Some(&previous), false).state, "working");
+        // claim 직후 queued도 마찬가지다 (파란 체크가 바로 풀려야 한다).
+        let queued = serde_json::json!({"state": "queued", "progressPercent": 0, "updatedAtMs": 200});
+        assert_eq!(merge_status(&job, Some(&queued), Some(&previous), false).state, "queued");
+        // 새 결과가 도착해 status가 done이 되면 완료로 읽힌다.
+        let done_status = serde_json::json!({"state": "done", "progressPercent": 100, "updatedAtMs": 300});
+        let fresh = serde_json::json!({"state": "done", "createdAtMs": 300});
+        assert_eq!(merge_status(&job, Some(&done_status), Some(&fresh), false).state, "done");
     }
 
     #[test]

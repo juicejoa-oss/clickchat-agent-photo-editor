@@ -618,8 +618,10 @@ fn agent_identity(shared: &Arc<Mutex<BridgeState>>) -> (String, String) {
     shared.lock().map(|st| (st.agent_id.clone().unwrap_or_default(), st.agent_name.clone().unwrap_or_else(|| "Agent".into()))).unwrap_or_default()
 }
 
-/// 작업을 집어간다. marked/queued만 가능하고, 다른 에이전트가 리스를
-/// 쥐고 있으면 409다. 같은 에이전트의 재claim은 리스 연장이다.
+/// 작업을 집어간다. 지시를 받은 순간 claim하면 편집기 파란 체크가
+/// 바로 풀리고 대기열이 queued로 바뀐다. 재처리 지시(done/imported/
+/// failed)도 claim할 수 있다. 다른 에이전트가 리스를 쥐고 있으면
+/// 409다. 같은 에이전트의 재claim은 리스 연장이다.
 fn claim(req: &Request, exchange: &std::path::Path, id: &str, shared: &Arc<Mutex<BridgeState>>) -> Response {
     if !valid_job_id(id) {
         return error_response(400, "Invalid job id.");
@@ -642,7 +644,7 @@ fn claim(req: &Request, exchange: &std::path::Path, id: &str, shared: &Arc<Mutex
             json!({ "ok": false, "error": "Job is already claimed by another agent.", "claimedByName": job.get("claimedByName"), "claimLeaseExpiresAtMs": lease_until }),
         );
     }
-    if !matches!(state.as_str(), "marked" | "queued" | "working") {
+    if !matches!(state.as_str(), "marked" | "queued" | "working" | "done" | "imported" | "failed") {
         return json_response(409, json!({ "ok": false, "error": format!("Job is {state} and cannot be claimed."), "state": state }));
     }
     if dir.join("cancel.json").is_file() {
@@ -659,10 +661,13 @@ fn claim(req: &Request, exchange: &std::path::Path, id: &str, shared: &Arc<Mutex
     if let Err(e) = write_json_file(&dir.join("job.json"), &job) {
         return error_response(500, &e);
     }
-    let _ = write_json_file(
-        &dir.join("status.json"),
-        &json!({ "id": id, "state": "queued", "progressPercent": 0, "message": format!("Claimed by {claimed_name}"), "error": Value::Null, "updatedAtMs": now }),
-    );
+    let status = json!({ "id": id, "state": "queued", "progressPercent": 0, "message": format!("Claimed by {claimed_name}"), "error": Value::Null, "updatedAtMs": now });
+    let _ = write_json_file(&dir.join("status.json"), &status);
+    // output 쪽 옛 status(done 등)가 더 최근으로 읽히지 않게 같이 쓴다.
+    let output_dir = exchange.join("output").join(id);
+    if output_dir.is_dir() {
+        let _ = write_json_file(&output_dir.join("status.json"), &status);
+    }
     let _ = std::fs::remove_file(dir.join("retry.json"));
     json_response(
         200,

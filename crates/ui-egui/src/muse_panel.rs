@@ -272,16 +272,31 @@ pub fn auto_import(app: &mut crate::PhotocraftApp, ctx: &egui::Context) {
     {
         let Ok(mut st) = shared.lock() else { return };
         if now - st.last_import_check < 2.0 {
+            // 스로틀에 걸려 그냥 돌아가면, 활성 작업이 끝난 뒤에는
+            // 다음 프레임을 깨울 것이 없어 done 결과가 안 들어온다.
+            // 남은 시간 뒤에 한 번 더 확인하게 예약한다.
+            let remain = 2.0 - (now - st.last_import_check);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remain.max(0.05)));
             return;
         }
         st.last_import_check = now;
     }
     // 활성 탭이 원본이 아니어도 가져온다. 캐릭터시트는 새 문서로,
     // 일반 결과는 원본 탭으로 들어간다 (다른 파일 작업 중에도 도착).
-    let has_done = crate::agent_status::list_jobs().iter().any(|j| j.state == "done");
+    let jobs = crate::agent_status::list_jobs();
+    let has_done = jobs.iter().any(|j| j.state == "done");
     if !has_done {
+        // 진행 중 작업이 있으면 끝나는 순간을 놓치지 않게 계속 확인한다.
+        // (대기열·지목 표시도 같은 주기로 다시 그린다.)
+        if jobs.iter().any(|j| j.is_active()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(700));
+        }
         return;
     }
+    // done이 있는데 대상 탭이 닫혀 있어 못 가져온 경우에도, 탭을 다시
+    // 열면 들어오게 주기적으로 다시 시도한다. 가져온 뒤에도 남은
+    // done이 있으면 다음 확인에서 이어서 가져온다.
+    ctx.request_repaint_after(std::time::Duration::from_secs(2));
     if let Ok(out) = crate::menus::invoke(app, ctx, "edit.importAgentResult", serde_json::json!({})) {
         app.ui.status = if out.get("kind").and_then(serde_json::Value::as_str) == Some("character_sheet") {
             "Character sheet opened as a new document.".into()
