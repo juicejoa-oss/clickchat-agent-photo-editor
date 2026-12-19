@@ -833,8 +833,8 @@ pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
         "blankCanvas": whole_document && is_blank_canvas(doc),
         "referenceFile": if reference.is_some() { json!("reference.png") } else { Value::Null },
         // 에이전트 이름은 본문 필드로 (한국어 이름은 HTTP 헤더에 못 넣는다).
-        "agentName": params["agentName"].as_str().unwrap_or("뮤망이"),
-        "agent_name": params["agentName"].as_str().unwrap_or("뮤망이"),
+        "agentName": params["agentName"].as_str().unwrap_or("일먕이"),
+        "agent_name": params["agentName"].as_str().unwrap_or("일먕이"),
         "panelLanguage": params["panelLanguage"].as_str().unwrap_or("ko"),
         "panel_language": params["panelLanguage"].as_str().unwrap_or("ko"),
         "contextWidth": width,
@@ -845,6 +845,10 @@ pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
         // 개인화 파일 경로: 에이전트가 추측 없이 읽는다. 없으면 편집기가
         // 템플릿을 만들어 두고, 있으면 절대 덮지 않는다.
         "personalSkillPath": ensure_personal_skill().map(|p| p.to_string_lossy().into_owned()),
+        // 이미지 생성 백엔드: comfyui(기본) | agent(Agent image).
+        // agent면 에이전트가 자기 이미지 도구로 만들고, ComfyUI 스크립트는
+        // 이 작업을 로컬 모델로 처리하면 안 된다.
+        "imageBackend": params["imageBackend"].as_str().filter(|b| matches!(*b, "comfyui" | "agent")).unwrap_or("comfyui"),
     });
     if let Some(kind) = params["kind"].as_str().filter(|k| !k.is_empty()) {
         job["kind"] = json!(kind);
@@ -924,12 +928,18 @@ fn is_selection_result(mode: &str, bounds: Option<Rect>, doc_rect: Rect) -> bool
         })
 }
 
+/// 결과 가져오기는 활성 문서 기준이 아니다. 캐릭터시트는 새 문서로
+/// 열리고, 일반 결과는 원본 문서 탭이 열려 있으면 그 탭에 들어간다.
+/// 사용자가 다음 파일로 넘어가 있어도 결과가 도착해야 한다.
+pub(super) fn import_available(_s: &Session) -> std::result::Result<(), String> {
+    Ok(())
+}
+
 /// 결과 가져오기: 에이전트가 output에 넣은 결과를 선택 안쪽만 새 레이어로
 /// 합성한다. 마스크 밖 픽셀은 원본 그대로다 (경계 부드럽게 기본 0).
 pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Value> {
-    available(s).map_err(EngineError::Other)?;
     let exchange = crate::ai_queue::exchange_dir().ok_or_else(|| bad(CMD, "Agent exchange folder is unavailable"))?;
-    let doc_name = s.active().ok_or(EngineError::NoDocument)?.doc.name.clone();
+    let previous_active = s.active_index();
     // 결과는 만든 순서대로 가져온다 (재시도 후보 폴더명 정렬에 기대지 않는다).
     let mut candidates: Vec<(u64, String, std::path::PathBuf, Value)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(exchange.join("output")) {
@@ -950,11 +960,6 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
             {
                 continue;
             }
-            if let Some(name) = meta["documentName"].as_str().filter(|n| !n.is_empty())
-                && name != doc_name
-            {
-                continue;
-            }
             let id = meta["id"].as_str().map(str::to_owned).unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
             let created = meta["createdAtMs"].as_u64().unwrap_or_else(|| {
                 std::fs::metadata(dir.join("result.json"))
@@ -970,7 +975,28 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
     candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     for (_, id, dir, meta) in candidates {
         let whole_document = meta["wholeDocument"].as_bool() == Some(true);
-        let mode = meta["mode"].as_str().unwrap_or("");
+        let mode = meta["mode"].as_str().unwrap_or("").to_owned();
+        let mode = mode.as_str();
+        let is_sheet = meta["kind"].as_str() == Some("character_sheet") || mode == "character_sheet";
+        // 일반 결과의 대상 문서: documentId 우선, 없으면 문서명+경로.
+        // 대상 탭이 닫혀 있으면 가져오지 않고 done으로 남긴다 (엉뚱한
+        // 문서에 얹지 않는다). 캐릭터시트는 새 문서라 대상이 필요 없다.
+        let target_index = if is_sheet {
+            None
+        } else {
+            let by_id = meta["documentId"].as_u64().and_then(|doc_id| s.documents().iter().position(|st| st.doc.id.0 == doc_id));
+            let by_name = meta["documentName"].as_str().filter(|n| !n.is_empty()).and_then(|name| {
+                let path = meta["documentPath"].as_str().filter(|p| !p.is_empty());
+                s.documents().iter().position(|st| st.doc.name == name && path.is_none_or(|p| st.path.as_deref() == Some(p)))
+            });
+            match by_id.or(by_name) {
+                Some(index) => Some(index),
+                None => continue,
+            }
+        };
+        if let Some(index) = target_index {
+            s.set_active(index);
+        }
         let bounds = meta_rect(&meta, "bounds");
         // 텍스트 위치 영역: 편집 영역과 따로 지정됐으면 합성 패치는
         // 둘의 합집합이다. 안 그러면 선택 밖 빈 배경에 그려진 글자가
@@ -1008,6 +1034,19 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
             surface.prune();
             doc.insert_above(None, layer);
             let index = s.add_document(doc, None);
+            // 원본 탭을 보고 있었으면 새 시트로 넘어가고, 다른 파일
+            // 작업 중이었으면 그 탭으로 돌아간다 (시트 탭은 열려 있다).
+            let source_active = previous_active.is_some_and(|prev| {
+                s.documents().get(prev).is_some_and(|st| {
+                    meta["documentId"].as_u64().is_some_and(|doc_id| st.doc.id.0 == doc_id)
+                        || meta["documentName"].as_str().is_some_and(|name| st.doc.name == name)
+                })
+            });
+            if !source_active
+                && let Some(prev) = previous_active
+            {
+                s.set_active(prev);
+            }
             let mut meta = meta;
             meta["state"] = json!("imported");
             let _ = std::fs::write(dir.join("result.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
@@ -1050,6 +1089,9 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
             bounds.unwrap_or(doc_rect).intersect(&doc_rect)
         };
         if patch.is_empty() {
+            if let Some(prev) = previous_active {
+                s.set_active(prev);
+            }
             continue;
         }
         let source_job = meta["sourceJobId"].as_str().unwrap_or(&id).to_owned();
@@ -1155,7 +1197,14 @@ pub(super) fn import_agent_result(s: &mut Session, _params: &Value) -> Result<Va
             job["state"] = json!("imported");
             let _ = std::fs::write(&inbox_job, serde_json::to_string_pretty(&job).unwrap_or_default());
         }
+        let target_name = s.active().map(|st| st.doc.name.clone()).unwrap_or_default();
+        if let Some(prev) = previous_active
+            && Some(prev) != target_index
+        {
+            s.set_active(prev);
+        }
         return Ok(json!({"imported": 1, "jobId": id, "sourceJobId": source_job,
+                         "documentName": target_name,
                          "layer": outcome.0.0, "replacedLayers": outcome.1,
                          "layerName": result_layer_name(&meta),
                          "seed": meta["seed"], "attempt": meta["attempt"]}));

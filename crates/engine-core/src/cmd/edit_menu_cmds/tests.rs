@@ -696,7 +696,7 @@ fn mark_for_agent_accepts_agent_params_and_writes_inbox() {
     let dir = std::path::PathBuf::from(dir);
     let _ = std::fs::remove_dir_all(&dir);
     let mut s = session(8);
-    let out = s.execute("edit.markForAgent", json!({"agentName": "뮤망이", "panelLanguage": "ko"})).unwrap();
+    let out = s.execute("edit.markForAgent", json!({"agentName": "일먕이", "panelLanguage": "ko"})).unwrap();
     let path = out["path"].as_str().unwrap();
     assert!(std::path::Path::new(path).join("job.json").is_file());
     assert!(std::path::Path::new(path).join("input.png").is_file());
@@ -709,8 +709,9 @@ fn mark_for_agent_accepts_agent_params_and_writes_inbox() {
         .execute(
             "edit.markForAgent",
             json!({
-                "agentName": "뮤망이",
+                "agentName": "일먕이",
                 "panelLanguage": "ko",
+                "imageBackend": "agent",
                 "kind": "character_sheet",
                 "characterSheet": {
                     "size": 16,
@@ -725,6 +726,7 @@ fn mark_for_agent_accepts_agent_params_and_writes_inbox() {
     let path = out["path"].as_str().unwrap();
     let job: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(path).join("job.json")).unwrap()).unwrap();
     assert_eq!(job["kind"], "character_sheet");
+    assert_eq!(job["imageBackend"], "agent");
     assert_eq!(job["characterSheet"]["size"], 16);
     assert_eq!(job["characterSheet"]["headToToe"], true);
     assert_eq!(job["characterSheet"]["closeUps"], false);

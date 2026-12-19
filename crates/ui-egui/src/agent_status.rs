@@ -82,6 +82,8 @@ pub struct AgentJobStatus {
     pub queue_total: Option<usize>,
     pub document_name: String,
     pub whole_document: bool,
+    /// character_sheet 등 작업 종류. 대기열에서 무엇인지 구분한다.
+    pub kind: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     /// Retry를 눌렀지만 에이전트가 아직 다시 집어가지 않은 상태.
@@ -141,6 +143,7 @@ pub fn merge_status_cancel(job: &Value, status: Option<&Value>, result: Option<&
         queue_total: job.get("queueTotal").and_then(Value::as_u64).map(|n| n as usize),
         document_name: str_field(job, "documentName").unwrap_or_default(),
         whole_document: job.get("wholeDocument").and_then(Value::as_bool).unwrap_or(false),
+        kind: str_field(job, "kind"),
         created_at_ms: u64_field(job, "createdAtMs"),
         updated_at_ms: u64_field(job, "updatedAtMs"),
         retry_requested,
@@ -180,6 +183,9 @@ pub fn merge_status_cancel(job: &Value, status: Option<&Value>, result: Option<&
         }
         if out.document_name.is_empty() {
             out.document_name = str_field(result, "documentName").unwrap_or_default();
+        }
+        if out.kind.is_none() {
+            out.kind = str_field(result, "kind");
         }
     }
     if out.state == "failed" && out.error.is_none() {
@@ -360,7 +366,35 @@ pub fn load_comfy_settings() -> Option<Value> {
 pub fn save_comfy_settings(value: &Value) -> Result<(), String> {
     let dir = photocraft_engine::ai_queue::exchange_dir().ok_or("Agent exchange folder is unavailable")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    write_json(&dir.join("comfy-settings.json"), value)
+    // Agent image 선택은 Comfy 설정 저장에 지워지면 안 된다.
+    let mut value = value.clone();
+    if value.get("imageBackend").is_none()
+        && let Some(previous) = load_comfy_settings().and_then(|v| v.get("imageBackend").cloned())
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("imageBackend".into(), previous);
+    }
+    write_json(&dir.join("comfy-settings.json"), &value)
+}
+
+/// 이미지 생성 백엔드: "comfyui"(기본, 로컬) | "agent"(Agent image).
+/// comfy-settings.json에 같이 저장해 지목할 때 job.json에 실린다.
+/// Comfy가 없다고 몰래 agent로 넘어가지 않는다: 사용자가 Agent connect
+/// 패널에서 고른 경우만 agent다.
+pub fn load_image_backend() -> String {
+    load_comfy_settings()
+        .and_then(|v| v.get("imageBackend").and_then(Value::as_str).map(str::to_owned))
+        .filter(|b| matches!(b.as_str(), "comfyui" | "agent"))
+        .unwrap_or_else(|| "comfyui".into())
+}
+
+pub fn save_image_backend(backend: &str) -> Result<(), String> {
+    let backend = if backend == "agent" { "agent" } else { "comfyui" };
+    let mut value = load_comfy_settings().unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("imageBackend".into(), Value::String(backend.into()));
+    }
+    save_comfy_settings(&value)
 }
 
 /// 작업 상태 (marked/queued/working/done/imported...). 없으면 None.

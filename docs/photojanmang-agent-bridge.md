@@ -64,3 +64,28 @@ Rules that keep the queue honest:
 - The bridge never starts work by itself. It only answers when the
   paired agent asks; there is no polling watcher and no token cost
   while idle.
+
+## Agent image
+
+The Agent connect panel has an **Image generation** choice:
+`ComfyUI (local)` (default) or `Agent image`. The choice is stored in
+`comfy-settings.json` (`imageBackend`) and copied into every new
+`job.json` as `imageBackend: "comfyui" | "agent"`.
+
+- `comfyui`: the local ComfyUI models make the image (the agent runs
+  `photojanmang-agent.py` as before).
+- `agent`: for users without ComfyUI. The paired agent makes the image
+  with its own image tool and submits the PNG through the result
+  endpoint (or `output/<id>/result.png` + `result.json`). Layouts still
+  apply — character-sheet views, text place, marked-area compositing —
+  but resolution and quality follow the agent's model; a 16MP
+  character sheet is not guaranteed. The ComfyUI script refuses
+  `imageBackend: "agent"` jobs instead of silently using local models.
+- There is no automatic fallback: if ComfyUI is missing, the editor
+  does not switch to Agent image by itself. The user picks it.
+
+Claiming a job (or reporting `queued`/`working`) clears the blue mark
+in the editor right away, so the user can move to the next file while
+the agent works. Results import into their source document tab even
+while another tab is active; a character sheet opens as a new document
+tab without stealing the tab the user is working in.

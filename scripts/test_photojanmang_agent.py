@@ -150,6 +150,15 @@ class CharacterSheetTest(unittest.TestCase):
         self.assertEqual(stitch["direction"], "down")
         self.assert_no_dangling(graph)
 
+    def test_agent_image_job_is_refused_by_comfy_script(self):
+        # Agent image 작업은 Comfy 스크립트가 몰래 처리하면 안 된다.
+        with self.assertRaises(agent.JobError) as caught:
+            agent.process_one(
+                Path("."), Path("inbox/mark-1"),
+                {"id": "mark-1", "imageBackend": "agent"},
+                "make it", "label", 1, None)
+        self.assertIn("Agent image", str(caught.exception))
+
     def test_minimax_text_encoder_selection(self):
         self.assertEqual(agent.minimax_clip_name("int8"),
                          "qwen3vl_32b_minimax_h3_int8_convrot.safetensors")

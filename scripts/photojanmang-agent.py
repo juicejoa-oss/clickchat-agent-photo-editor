@@ -1537,6 +1537,15 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
     if not job_id or len(job_id) > 120 or not all(
             c.isalnum() or c in "-_" for c in job_id):
         raise JobError(f"invalid job id: {job_id!r}")
+    # Agent image 작업은 에이전트 자기 이미지 도구 몫이다. 이 스크립트
+    # (ComfyUI)로 몰래 처리하면 사용자가 고른 백엔드와 품질이 달라진다.
+    # 상태는 건드리지 않고 거부한다.
+    if str(meta.get("imageBackend") or "comfyui").lower() == "agent":
+        raise JobError(
+            f"job {job_id} is Agent image (imageBackend=agent): make it "
+            "with the agent's own image tool and submit the PNG through "
+            "the bridge result endpoint or output/<id>/result.png + "
+            "result.json. Do not run the ComfyUI script for it.")
     token = None
     status = None
     started = False
@@ -1777,6 +1786,9 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
         (out_dir / "result.png").write_bytes(png)
         result = {"id": output_id, "sourceJobId": job_id, "state": "done",
                   "documentName": meta.get("documentName", ""),
+                  "documentId": meta.get("documentId"),
+                  "documentPath": meta.get("documentPath"),
+                  "imageBackend": meta.get("imageBackend", "comfyui"),
                   "bounds": union_bounds(meta) if mode in ("edit", "speech") else bounds,
                   "textBounds": _rect(meta.get("textBounds")),
                   "documentBounds": meta.get("documentBounds"),
@@ -1801,7 +1813,7 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                   "autoPrompt": False if (getattr(args, "backend", "") == "minimax")
                   else not bool(getattr(args, "no_auto_prompt", False)
                                 or meta.get("noAutoPrompt")),
-                  "agent_name": meta.get("agent_name", "뮤망이"),
+                  "agent_name": meta.get("agent_name", "일먕이"),
                   "panel_language": meta.get("panel_language", "ko"),
                   "elapsedSeconds": round(elapsed, 1),
                   "createdAtMs": now_ms()}

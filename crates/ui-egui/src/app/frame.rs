@@ -299,6 +299,7 @@ impl PhotocraftApp {
                     if !home {
                         crate::agent_strip::block_popup_wheel(ui.ctx());
                         crate::agent_strip::next_file_shortcut(app, ui.ctx());
+                        crate::agent_strip::fit_on_screen_shortcut(app, ui.ctx());
                     }
                     run(app, ui);
                 });
@@ -307,10 +308,16 @@ impl PhotocraftApp {
             })
             .show(ui, self);
         self.ui.view.screen_mode = mode;
-        // 웹뷰는 미니창·모달 다이얼로그 동안만 숨긴다 (팝업은 위치 제한 우선).
+        // 웹뷰는 미니창·모달 다이얼로그 동안 숨긴다. 팝업은 위치 제한이
+        // 우선이지만, 레이어 메뉴처럼 도크에서 열려 스트립까지 뻗는
+        // 팝업은 위치를 바꿀 수 없어 열려 있는 동안만 웹뷰를 숨긴다
+        // (WEBVIEW_SPEC 3.2 차선, 숨김 목록: 스트립과 겹치는 팝업 전부).
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let hide = crate::mini_panel::is_active(&ctx) || !self.framework.dialogs.open_dialogs().is_empty();
+            let popup_over_strip = crate::muse_panel::strip_left(&ctx).is_some_and(|strip_left| {
+                craft::ui::runtime::overlay::open_popups(&ctx).iter().any(|(_, _, rect)| rect.right() > strip_left + 1.0)
+            });
+            let hide = crate::mini_panel::is_active(&ctx) || !self.framework.dialogs.open_dialogs().is_empty() || popup_over_strip;
             crate::muse_panel::show(ui, hide);
             crate::muse_panel::auto_import(self, &ctx);
             // 위쪽 작은 아이콘 툴팁: 웹뷰에 가리지 않게 왼쪽 아래로 직접 그린다.

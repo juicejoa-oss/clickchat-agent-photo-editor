@@ -112,6 +112,10 @@ struct StripState {
     character_panel_height: f32,
     comfy_open: bool,
     bridge_open: bool,
+    /// Agent image 선택: "comfyui"(기본) | "agent". Agent connect 패널에서
+    /// 고르고 comfy-settings.json에 저장돼 지목 job에 실린다.
+    image_backend: String,
+    image_backend_loaded: bool,
     bridge_panel_height: f32,
     comfy_loaded: bool,
     comfy_model: String,
@@ -227,7 +231,9 @@ pub fn take_reference_drop(ctx: &egui::Context, pos: Option<egui::Pos2>, paths: 
     }
     if filled {
         st.last_reference_drop = Some((paths.to_vec(), std::time::Instant::now()));
-        if let Some(job_id) = st.last_job_id.clone() {
+        if let Some(job_id) = st.last_job_id.clone()
+            && crate::agent_status::job_state(&job_id).as_deref() == Some("marked")
+        {
             let refs = st.references.clone();
             let _ = crate::agent_status::attach_references(&job_id, &refs);
         }
@@ -277,11 +283,12 @@ fn open_next_file(app: &mut PhotocraftApp) {
     }
 }
 
-/// 마지막 지목 작업이 끝났는지. 끝나면 Mark 파란 표시를 끄고 코랄로
-/// 돌아간다. 실패해도 표시는 해제하되, 실패 이유와 Retry는 작업
-/// 목록에서 계속 볼 수 있다.
-fn mark_finished(state: Option<&str>) -> bool {
-    matches!(state, Some("done" | "imported" | "failed" | "cancelled"))
+/// 에이전트가 명령을 받았는지. 받으면(queued/working) 지목 체크를
+/// 바로 해제한다: 다음 파일로 넘어가도 이전 지목 표시가 남아
+/// 헷갈리지 않게 하기 위해서다. 완료·실패도 당연히 해제한다.
+/// 실패 이유와 Retry는 작업 목록에서 계속 볼 수 있다.
+fn mark_received(state: Option<&str>) -> bool {
+    matches!(state, Some("queued" | "working" | "done" | "imported" | "failed" | "cancelled"))
 }
 
 fn selection_bounds(app: &PhotocraftApp) -> Option<[i32; 4]> {
@@ -299,10 +306,8 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
         .unwrap_or_default();
     // Marked 상태에서 다시 누르면 해제한다. 아직 안 집어간 지목은
     // 취소해 에이전트가 옛 지목을 처리하지 않게 한다.
-    if already_marked && !speech {
-        if let Some(job_id) = &last_job_id
-            && matches!(crate::agent_status::job_state(job_id).as_deref(), Some("marked" | "queued"))
-        {
+    if already_marked && !speech && last_job_id.as_deref().and_then(crate::agent_status::job_state).as_deref() == Some("marked") {
+        if let Some(job_id) = &last_job_id {
             let _ = crate::agent_status::request_cancel(job_id);
         }
         if let Ok(mut st) = shared.lock() {
@@ -320,7 +325,7 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     // 텍스트만 따로 할 때는 앞 작업이 끝난 뒤라 아래 새 지목으로 간다.
     if speech
         && let Some(job_id) = &last_job_id
-        && matches!(crate::agent_status::job_state(job_id).as_deref(), Some("marked" | "queued"))
+        && crate::agent_status::job_state(job_id).as_deref() == Some("marked")
         && let Some(text_bounds) = selection_bounds(app)
         && Some(text_bounds) != last_bounds
     {
@@ -336,7 +341,12 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
         }
         return;
     }
-    match crate::menus::invoke(app, ctx, "edit.markForAgent", serde_json::json!({"agentName": "뮤망이", "panelLanguage": crate::i18n::current().code()})) {
+    match crate::menus::invoke(
+        app,
+        ctx,
+        "edit.markForAgent",
+        serde_json::json!({"agentName": "일먕이", "panelLanguage": crate::i18n::current().code(), "imageBackend": crate::agent_status::load_image_backend()}),
+    ) {
         Ok(out) => {
             let references = shared.lock().map(|st| st.references.clone()).unwrap_or_default();
             let mut note = String::new();
@@ -393,8 +403,9 @@ fn mark_character(app: &mut PhotocraftApp, ctx: &egui::Context) {
         })
         .unwrap_or((16, "regular".into(), false, false, false));
     let params = serde_json::json!({
-        "agentName": "뮤망이",
+        "agentName": "일먕이",
         "panelLanguage": crate::i18n::current().code(),
+        "imageBackend": crate::agent_status::load_image_backend(),
         "kind": "character_sheet",
         "characterSheet": {
             "size": size,
@@ -439,6 +450,16 @@ pub fn block_popup_wheel(ctx: &egui::Context) {
 pub fn next_file_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context) {
     if !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::N)) {
         open_next_file(app);
+    }
+}
+
+/// Ctrl+0(Fit on Screen)을 편집기 전체에서 받는다. 캔버스 포커스가
+/// 패널에 있어도 동작해야 한다. 텍스트 입력 중에는 글자라 건드리지
+/// 않는다. 웹뷰 채팅에 포커스가 있으면 키가 편집기에 오지 않으므로,
+/// 편집기를 한 번 클릭하면 포커스가 돌아온다 (muse_panel 규칙).
+pub fn fit_on_screen_shortcut(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    if !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
+        let _ = crate::menus::invoke(app, ctx, "view.fitOnScreen", serde_json::json!({}));
     }
 }
 
@@ -610,7 +631,7 @@ fn toggle_text_area(app: &mut PhotocraftApp, shared: &Arc<Mutex<StripState>>) {
         let (job_id, last_bounds) = shared.lock().map(|st| (st.last_job_id.clone(), st.last_job_bounds)).unwrap_or_default();
         match (job_id, selection_bounds(app)) {
             (Some(job_id), Some(text_bounds))
-                if Some(text_bounds) != last_bounds && matches!(crate::agent_status::job_state(&job_id).as_deref(), Some("marked" | "queued")) =>
+                if Some(text_bounds) != last_bounds && crate::agent_status::job_state(&job_id).as_deref() == Some("marked") =>
             {
                 let ok = crate::agent_status::attach_text(&job_id, Some(text_bounds)).is_ok();
                 if ok && let Ok(mut st) = shared.lock() {
@@ -643,40 +664,35 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
     let ctx = ui.ctx().clone();
     let shared = state(&ctx);
     let active = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
-    let (marked, character_marked) = {
+    let (marked, character_marked, speech_armed_now) = {
         let Ok(mut st) = shared.lock() else { return };
-        if st.marked_doc.is_some() && st.marked_doc != active {
-            st.marked_doc = None;
-        }
-        // 결과가 레이어로 들어오거나 실패하면 같은 문서에서도 파란
-        // 표시를 끈다. marked/queued/working인 동안만 유지한다.
-        // Text area와 Character도 같은 규칙이다: Text area는 붙은 작업이
-        // 끝나면 꺼지고(예전에는 speech_armed가 남아 파란 표시가 안
-        // 돌아왔다), Character는 시트 작업이 끝나면 꺼진다.
+        // 에이전트가 명령을 받으면(queued/working) 지목 체크를 바로
+        // 해제한다. 완료를 기다리면 다음 파일로 넘어가도 이전 지목
+        // 표시가 남아 헷갈린다. Text area와 Character도 같은 규칙이다.
         if st.marked_doc.is_some() || st.speech_job_id.is_some() || st.character_job_id.is_some() {
             let due = st.mark_checked_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(700));
             if due {
                 st.mark_checked_at = Some(std::time::Instant::now());
-                let finished = |job: &Option<String>| mark_finished(job.as_deref().and_then(crate::agent_status::job_state).as_deref());
-                if finished(&st.last_job_id) {
+                let received = |job: &Option<String>| mark_received(job.as_deref().and_then(crate::agent_status::job_state).as_deref());
+                if received(&st.last_job_id) {
                     st.marked_doc = None;
                     st.last_job_id = None;
                     st.last_job_bounds = None;
                 }
-                if finished(&st.speech_job_id) {
+                if received(&st.speech_job_id) {
                     st.speech_armed = false;
                     st.speech_job_id = None;
                 }
-                if finished(&st.character_job_id) {
+                if received(&st.character_job_id) {
                     st.character_marked_doc = None;
                     st.character_job_id = None;
                 }
             }
         }
-        (st.marked_doc.is_some(), st.character_job_id.is_some())
+        (st.marked_doc.is_some(), st.character_job_id.is_some(), st.speech_job_id.is_some())
     };
-    if marked || character_marked {
-        // 완료를 놓치지 않게 주기적으로 다시 그려 상태를 확인한다.
+    if marked || character_marked || speech_armed_now {
+        // 에이전트가 받는 순간 표시를 끄게 주기적으로 다시 그린다.
         ctx.request_repaint_after(std::time::Duration::from_millis(700));
     }
     let has_doc = active.is_some();
@@ -967,7 +983,7 @@ fn sync_two_step(st: &mut StripState) {
 fn show_bridge_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
     let shared = state(ctx);
     let width = 300.0;
-    let height = shared.lock().map(|st| st.bridge_panel_height).unwrap_or(0.0).max(360.0);
+    let height = shared.lock().map(|st| st.bridge_panel_height).unwrap_or(0.0).max(470.0);
     let pos = popup_pos(ctx, column, width, height, anchor_y);
     let bridge = crate::agent_bridge::snapshot();
     // 코드 만료 카운트다운과 연결 상태가 살아 있게 다시 그린다.
@@ -1014,6 +1030,36 @@ fn show_bridge_panel(ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
                     .weak()
                     .small(),
             );
+            ui.separator();
+            // Agent image: ComfyUI가 없는 사람을 위한 대체. 기본은 ComfyUI.
+            // 품질·해상도는 에이전트 모델을 따르며 16MP는 보장되지 않는다.
+            ui.label(egui::RichText::new("Image generation").strong());
+            if let Ok(mut st) = shared.lock() {
+                if !st.image_backend_loaded {
+                    st.image_backend_loaded = true;
+                    st.image_backend = crate::agent_status::load_image_backend();
+                }
+                if !matches!(st.image_backend.as_str(), "comfyui" | "agent") {
+                    st.image_backend = "comfyui".into();
+                }
+                let before = st.image_backend.clone();
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut st.image_backend, "comfyui".to_owned(), "ComfyUI (local)");
+                    ui.selectable_value(&mut st.image_backend, "agent".to_owned(), "Agent image");
+                });
+                if st.image_backend != before {
+                    let _ = crate::agent_status::save_image_backend(&st.image_backend);
+                }
+                ui.label(
+                    egui::RichText::new(if st.image_backend == "agent" {
+                        "The agent makes images with its own image tool. Layouts (character sheet, text place) still apply; resolution follows the agent model."
+                    } else {
+                        "Local ComfyUI models make the images. Choose Agent image only if ComfyUI is not installed."
+                    })
+                    .weak()
+                    .small(),
+                );
+            }
         });
     });
     if let Ok(mut st) = shared.lock() {
@@ -1458,14 +1504,16 @@ mod tests {
     }
 
     #[test]
-    fn mark_indicator_clears_only_when_the_job_is_finished() {
+    fn mark_indicator_clears_when_the_agent_receives_the_job() {
         for state in ["done", "imported", "failed", "cancelled"] {
-            assert!(mark_finished(Some(state)), "{state} clears the blue mark");
+            assert!(mark_received(Some(state)), "{state} clears the blue mark");
         }
-        for state in ["marked", "queued", "working"] {
-            assert!(!mark_finished(Some(state)), "{state} keeps the blue mark");
+        // 에이전트가 받으면(queued/working) 완료 전이라도 체크가 풀린다.
+        for state in ["queued", "working"] {
+            assert!(mark_received(Some(state)), "{state} clears the blue mark");
         }
-        assert!(!mark_finished(None));
+        assert!(!mark_received(Some("marked")), "marked keeps the blue mark");
+        assert!(!mark_received(None));
     }
 
     #[test]

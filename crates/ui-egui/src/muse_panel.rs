@@ -276,9 +276,8 @@ pub fn auto_import(app: &mut crate::PhotocraftApp, ctx: &egui::Context) {
         }
         st.last_import_check = now;
     }
-    if app.session.active().is_none() {
-        return;
-    }
+    // 활성 탭이 원본이 아니어도 가져온다. 캐릭터시트는 새 문서로,
+    // 일반 결과는 원본 탭으로 들어간다 (다른 파일 작업 중에도 도착).
     let has_done = crate::agent_status::list_jobs().iter().any(|j| j.state == "done");
     if !has_done {
         return;
@@ -286,6 +285,8 @@ pub fn auto_import(app: &mut crate::PhotocraftApp, ctx: &egui::Context) {
     if let Ok(out) = crate::menus::invoke(app, ctx, "edit.importAgentResult", serde_json::json!({})) {
         app.ui.status = if out.get("kind").and_then(serde_json::Value::as_str) == Some("character_sheet") {
             "Character sheet opened as a new document.".into()
+        } else if let Some(name) = out.get("documentName").and_then(serde_json::Value::as_str).filter(|n| !n.is_empty()) {
+            format!("Muse result applied to {name}. Ctrl+Z to undo.")
         } else {
             crate::i18n::t2("Muse result applied. Ctrl+Z to undo.", "뮤즈 결과를 적용했어요. Ctrl+Z로 되돌릴 수 있어요.").into()
         };

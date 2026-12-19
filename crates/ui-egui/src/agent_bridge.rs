@@ -100,6 +100,24 @@ fn new_pair_code() -> String {
     format!("{n:06}")
 }
 
+/// UTF-8 바이트가 latin-1 문자로 잘못 실려 온 이름("일먕이"가 9자로
+/// 깨진 경우)을 되돌린다. 모든 문자가 255 이하이고 그 바이트열이
+/// 유효한 UTF-8이며 비ASCII가 있을 때만 바꾼다. 정상 이름은 그대로다.
+fn repair_mojibake(text: &str) -> String {
+    if text.is_ascii() || !text.chars().all(|c| (c as u32) <= 0xff) {
+        return text.to_owned();
+    }
+    let bytes: Vec<u8> = text.chars().map(|c| c as u8).collect();
+    match std::str::from_utf8(&bytes) {
+        Ok(decoded) if !decoded.is_ascii() => decoded.to_owned(),
+        _ => text.to_owned(),
+    }
+}
+
+fn clean_agent_name(raw: Option<&str>) -> String {
+    repair_mojibake(raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Agent")).chars().take(64).collect()
+}
+
 fn token_hash(token: &str) -> String {
     blake3::hash(token.as_bytes()).to_hex().to_string()
 }
@@ -121,7 +139,7 @@ fn load_saved(st: &mut BridgeState) {
     let Some(path) = bridge_file() else { return };
     let Ok(text) = std::fs::read_to_string(&path) else { return };
     let Ok(value) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else { return };
-    st.agent_name = value.get("agentName").and_then(Value::as_str).map(str::to_owned);
+    st.agent_name = value.get("agentName").and_then(Value::as_str).map(repair_mojibake);
     st.agent_id = value.get("agentId").and_then(Value::as_str).map(str::to_owned);
     st.token_hash = value.get("tokenHash").and_then(Value::as_str).map(str::to_owned);
     st.paired_at_ms = value.get("pairedAtMs").and_then(Value::as_u64).unwrap_or(0);
@@ -454,16 +472,7 @@ fn ping(shared: &Arc<Mutex<BridgeState>>) -> Response {
 fn pair(req: &Request, shared: &Arc<Mutex<BridgeState>>) -> Response {
     let body = body_json(req);
     let code = body.get("code").and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_u64().map(|n| format!("{n:06}")))).unwrap_or_default();
-    let agent_name = body
-        .get("agent_name")
-        .or_else(|| body.get("agentName"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Agent")
-        .chars()
-        .take(64)
-        .collect::<String>();
+    let agent_name = clean_agent_name(body.get("agent_name").or_else(|| body.get("agentName")).and_then(Value::as_str));
     let Ok(mut st) = shared.lock() else { return error_response(500, "Bridge state unavailable.") };
     if st.pair_expires_at_ms <= now_ms() {
         rotate_code(&mut st);
@@ -536,6 +545,7 @@ fn job_summary(job: &crate::agent_status::AgentJobStatus) -> Value {
         "queueTotal": job.queue_total,
         "documentName": job.document_name,
         "wholeDocument": job.whole_document,
+        "kind": job.kind,
         "createdAtMs": job.created_at_ms,
         "updatedAtMs": job.updated_at_ms,
     })
@@ -619,14 +629,10 @@ fn claim(req: &Request, exchange: &std::path::Path, id: &str, shared: &Arc<Mutex
     let state = crate::agent_status::job_state_in(exchange, id).unwrap_or_else(|| "marked".into());
     let (agent_id, agent_name) = agent_identity(shared);
     let body = body_json(req);
-    let claimed_name = body
-        .get("agent_name")
-        .or_else(|| body.get("agentName"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(64).collect::<String>())
-        .unwrap_or(agent_name);
+    let claimed_name = match body.get("agent_name").or_else(|| body.get("agentName")).and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => clean_agent_name(Some(raw)),
+        _ => agent_name,
+    };
     let now = now_ms();
     let claimed_by = job.get("claimedBy").and_then(Value::as_str).unwrap_or_default().to_owned();
     let lease_until = job.get("claimLeaseExpiresAtMs").and_then(Value::as_u64).unwrap_or(0);
@@ -778,6 +784,9 @@ fn submit_result(req: &Request, exchange: &std::path::Path, id: &str, shared: &A
         "sourceJobId": id,
         "state": "done",
         "documentName": pick("documentName"),
+        "documentId": pick("documentId"),
+        "documentPath": pick("documentPath"),
+        "imageBackend": pick("imageBackend"),
         "bounds": pick("bounds"),
         "textBounds": pick("textBounds"),
         "documentBounds": pick("documentBounds"),
@@ -829,6 +838,17 @@ mod tests {
         }
         assert_eq!(token_hash("abc"), token_hash("abc"));
         assert_ne!(token_hash("abc"), token_hash("abd"));
+    }
+
+    #[test]
+    fn korean_agent_name_survives_pairing_and_mojibake_is_repaired() {
+        assert_eq!(clean_agent_name(Some("일먕이")), "일먕이");
+        // UTF-8 바이트가 latin-1 문자로 실려 온 경우.
+        let broken: String = "일먕이".as_bytes().iter().map(|b| *b as char).collect();
+        assert_eq!(broken.chars().count(), 9);
+        assert_eq!(clean_agent_name(Some(&broken)), "일먕이");
+        assert_eq!(clean_agent_name(Some("Codex")), "Codex");
+        assert_eq!(clean_agent_name(None), "Agent");
     }
 
     #[test]

@@ -126,6 +126,32 @@ fn summary_text(marks: &[crate::agent_status::AgentJobStatus], live: &[(&str, f3
     if ko { "뮤즈 작업".into() } else { "Muse jobs".into() }
 }
 
+/// 지금 대기열에 속하는 작업만 추린다. 옛 marked 잔재(그 뒤에 끝난
+/// 작업이 있는 지목)는 누적 숫자로 세지 않는다. working/queued는
+/// 언제 시작했든 지금 작업이고, 끝난 작업은 가장 최근 하나만 남긴다.
+fn current_marks(marks: &[crate::agent_status::AgentJobStatus]) -> Vec<crate::agent_status::AgentJobStatus> {
+    let latest_terminal_created = marks
+        .iter()
+        .filter(|m| matches!(m.state.as_str(), "done" | "imported" | "failed" | "cancelled"))
+        .map(|m| m.created_at_ms)
+        .max();
+    let latest_terminal_id = marks
+        .iter()
+        .rev()
+        .find(|m| matches!(m.state.as_str(), "done" | "imported" | "failed" | "cancelled"))
+        .map(|m| m.id.clone());
+    marks
+        .iter()
+        .filter(|m| match m.state.as_str() {
+            "working" | "queued" => true,
+            "marked" => latest_terminal_created.is_none_or(|t| m.created_at_ms >= t),
+            "done" | "imported" | "failed" | "cancelled" => Some(&m.id) == latest_terminal_id.as_ref(),
+            _ => false,
+        })
+        .cloned()
+        .collect()
+}
+
 /// 펼친 목록에서 옛 기록을 지금 작업과 구분하는 상대 시간.
 fn age_label(created_at_ms: u64, now_ms: u64) -> String {
     if created_at_ms == 0 || now_ms <= created_at_ms {
@@ -145,7 +171,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let jobs: Vec<_> = app.session.jobs_with_recent().into_iter().filter(|job| job.command == "edit.aiFill").collect();
     let state = state(ui.ctx());
     let now = ui.ctx().input(|i| i.time);
-    let (persisted, marks) = {
+    let (persisted, all_marks) = {
         let Ok(mut guard) = state.lock() else { return };
         if guard.dirty || now - guard.refreshed_at > 1.0 {
             guard.persisted = ai_queue::list();
@@ -160,6 +186,7 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let live_ids: Vec<u64> = jobs.iter().map(|job| job.id.0).collect();
     let persisted: Vec<_> =
         persisted.into_iter().filter(|job| !(job.session_id == ai_queue::session_id() && job.engine_job_id.is_some_and(|id| live_ids.contains(&id)))).collect();
+    let marks = current_marks(&all_marks);
     if jobs.is_empty() && persisted.is_empty() && marks.is_empty() {
         return;
     }
@@ -172,9 +199,15 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
     let has_finished = persisted.iter().any(|job| matches!(job.state.as_str(), "done" | "cancelled"));
     let mut action = None;
     let mut toggle_expanded = false;
+    // Muse 웹뷰 스트립이 열려 있으면 그 왼쪽에 붙인다. 오른쪽 아래에
+    // 그대로 두면 네이티브 웹뷰 아래로 들어가 대기열이 안 보인다.
+    let queue_offset_x = match crate::muse_panel::strip_left(ui.ctx()) {
+        Some(strip_left) => strip_left - ui.ctx().content_rect().right() - 16.0,
+        None => -16.0,
+    };
     egui::Window::new(title)
         .id(egui::Id::unique("ttalgak-ai-queue"))
-        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -48.0))
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(queue_offset_x, -48.0))
         .resizable(false)
         .collapsible(false)
         .title_bar(false)
@@ -212,7 +245,9 @@ pub fn show(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
             for mark in marks.iter().rev().take(8) {
                 ui.horizontal(|ui| {
                     ui.label(state_label(&mark.state));
-                    ui.label(if mark.whole_document {
+                    ui.label(if mark.kind.as_deref() == Some("character_sheet") {
+                        crate::i18n::t2("Character sheet", "캐릭터시트")
+                    } else if mark.whole_document {
                         crate::i18n::t2("Whole document", "전체 문서")
                     } else {
                         crate::i18n::t2("Marked area", "지목한 영역")
@@ -362,6 +397,23 @@ mod tests {
         assert_eq!(summary_text(&[mark("imported"), failed], &[], false), "Muse job · Failed: ComfyUI refused");
         assert_eq!(summary_text(&[mark("failed"), mark("imported")], &[], false), "Muse job · Done");
         assert_eq!(summary_text(&[mark("marked")], &[], false), "Muse job · Marked · waiting");
+    }
+
+    #[test]
+    fn current_marks_drop_stale_marked_leftovers() {
+        let mut old_marked = mark("marked");
+        old_marked.id = "old".into();
+        old_marked.created_at_ms = 100;
+        let mut done = mark("imported");
+        done.id = "done".into();
+        done.created_at_ms = 200;
+        let mut new_marked = mark("marked");
+        new_marked.id = "new".into();
+        new_marked.created_at_ms = 300;
+        let current = current_marks(&[old_marked, done, new_marked]);
+        let ids: Vec<&str> = current.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["done", "new"], "옛 marked 잔재는 대기 숫자에 안 들어간다");
+        assert_eq!(summary_text(&current, &[], false), "Muse job · Marked · waiting");
     }
 
     #[test]
