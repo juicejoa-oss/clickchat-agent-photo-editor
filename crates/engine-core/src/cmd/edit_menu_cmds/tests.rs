@@ -701,5 +701,35 @@ fn mark_for_agent_accepts_agent_params_and_writes_inbox() {
     assert!(std::path::Path::new(path).join("job.json").is_file());
     assert!(std::path::Path::new(path).join("input.png").is_file());
     assert!(std::path::Path::new(path).join("mask.png").is_file());
+
+    // Character 패널의 Mark character도 같은 명령을 쓴다. kind와
+    // characterSheet가 파라미터 규격에 없으면 unknown parameter로
+    // 거부돼 지목 자체가 남지 않는다.
+    let out = s
+        .execute(
+            "edit.markForAgent",
+            json!({
+                "agentName": "뮤망이",
+                "panelLanguage": "ko",
+                "kind": "character_sheet",
+                "characterSheet": {
+                    "size": 16,
+                    "body": "regular",
+                    "headToToe": true,
+                    "closeUps": false,
+                    "expressions": true
+                }
+            }),
+        )
+        .unwrap();
+    let path = out["path"].as_str().unwrap();
+    let job: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(path).join("job.json")).unwrap()).unwrap();
+    assert_eq!(job["kind"], "character_sheet");
+    assert_eq!(job["characterSheet"]["size"], 16);
+    assert_eq!(job["characterSheet"]["headToToe"], true);
+    assert_eq!(job["characterSheet"]["closeUps"], false);
+    // Close-ups가 꺼져 있으면 Expressions 체크가 남아 있어도 job에는
+    // false로 실린다.
+    assert_eq!(job["characterSheet"]["expressions"], false);
     let _ = std::fs::remove_dir_all(&dir);
 }

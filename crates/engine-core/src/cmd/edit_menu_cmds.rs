@@ -389,7 +389,15 @@ pub fn specs() -> Vec<CommandSpec> {
             ai_fill::fill
         ),
         #[cfg(not(target_arch = "wasm32"))]
-        spec!("edit.markForAgent", "Mark for Muse", ["Edit"], None, r#"{"agentName":text,"panelLanguage":text}"#, ai_fill::available, ai_fill::mark_for_agent),
+        spec!(
+            "edit.markForAgent",
+            "Mark for Muse",
+            ["Edit"],
+            None,
+            r##"{"agentName":text,"panelLanguage":text,"kind":text?,"characterSheet":{"size":4|8|16=16,"body":"short|regular|tall"="regular","headToToe":bool=false,"closeUps":bool=false,"expressions":bool=false}?,"mode":text?,"rotateDegrees":number?,"pad":{"left":int=0,"top":int=0,"right":int=0,"bottom":int=0}?,"padLeft":int?,"padTop":int?,"padRight":int?,"padBottom":int?,"referencePng":text?,"referencePath":text?}"##,
+            ai_fill::available,
+            ai_fill::mark_for_agent
+        ),
         #[cfg(not(target_arch = "wasm32"))]
         spec!("edit.importAgentResult", "Import Muse Result", ["Edit"], None, "{}", ai_fill::available, ai_fill::import_agent_result),
         #[cfg(not(target_arch = "wasm32"))]

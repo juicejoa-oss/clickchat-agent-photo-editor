@@ -939,7 +939,12 @@ fn show_character_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
                 });
                 ui.checkbox(&mut st.character_head_to_toe, "Head to toe");
                 ui.checkbox(&mut st.character_close_ups, "Close-ups");
-                // 표정은 클로즈업 행에서만 의미가 있다.
+                // 표정은 클로즈업 행에서만 의미가 있다. Close-ups를
+                // 끄면 Expressions 체크도 함께 풀어, 비활성 체크가
+                // 남아 보이는 상태를 만들지 않는다.
+                if !st.character_close_ups {
+                    st.character_expressions = false;
+                }
                 ui.add_enabled(st.character_close_ups, egui::Checkbox::new(&mut st.character_expressions, "Expressions"));
                 ui.label(egui::RichText::new("Background, unseen clothing and expression words go in the chat.").weak().small());
                 if ui.add_sized([width - 32.0, 28.0], egui::Button::new("Mark character")).clicked() {

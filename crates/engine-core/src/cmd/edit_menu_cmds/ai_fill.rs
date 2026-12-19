@@ -857,12 +857,15 @@ pub(super) fn mark_for_agent(s: &mut Session, params: &Value) -> Result<Value> {
         let sheet = &params["characterSheet"];
         let size = sheet["size"].as_u64().filter(|n| matches!(n, 4 | 8 | 16)).unwrap_or(16);
         let body = sheet["body"].as_str().filter(|b| matches!(*b, "short" | "regular" | "tall")).unwrap_or("regular");
+        let close_ups = sheet["closeUps"].as_bool() == Some(true);
         job["characterSheet"] = json!({
             "size": size,
             "body": body,
             "headToToe": sheet["headToToe"].as_bool() == Some(true),
-            "closeUps": sheet["closeUps"].as_bool() == Some(true),
-            "expressions": sheet["expressions"].as_bool() == Some(true),
+            "closeUps": close_ups,
+            // 표정은 클로즈업 행에서만 의미가 있다. Close-ups를 끈 뒤
+            // Expressions 체크만 남아 job에 실리는 일을 막는다.
+            "expressions": close_ups && sheet["expressions"].as_bool() == Some(true),
             "inputScope": if whole_document { "wholeDocument" } else { "selection" },
         });
     }
