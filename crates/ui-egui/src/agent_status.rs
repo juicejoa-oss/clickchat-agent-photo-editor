@@ -472,6 +472,23 @@ pub fn attach_speech(job_id: &str) -> Result<(), String> {
     attach_text(job_id, None)
 }
 
+/// 붙였던 텍스트 위치를 뗀다 (편집+텍스트 지목에서 텍스트만 취소).
+/// job 자체는 편집 지목으로 남는다.
+pub fn detach_text(job_id: &str) -> Result<(), String> {
+    let dir = job_dir(job_id).ok_or("Agent exchange folder is unavailable")?;
+    let _ = std::fs::remove_file(dir.join("speech.json"));
+    let job_path = dir.join("job.json");
+    if let Some(mut job) = read_json(&job_path)
+        && let Some(obj) = job.as_object_mut()
+    {
+        obj.remove("textBounds");
+        obj.remove("textArea");
+        obj.remove("speechBubble");
+        let _ = write_json(&job_path, &job);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

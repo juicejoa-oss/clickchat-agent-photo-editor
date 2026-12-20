@@ -77,6 +77,10 @@ struct DocStripState {
     references: [Option<(String, Vec<u8>)>; 4],
     speech_armed: bool,
     speech_job_id: Option<String>,
+    /// Text area를 켠 뒤 선택이 확정되길 기다리는 중인지.
+    /// 선택이 잠시 안정되면 그 자리로 바로 지목한다.
+    speech_pending_bounds: Option<[i32; 4]>,
+    speech_pending_since: Option<std::time::Instant>,
     last_job_id: Option<String>,
     last_job_bounds: Option<[i32; 4]>,
     character_marked_doc: Option<(u64, Option<String>)>,
@@ -293,21 +297,63 @@ fn selection_bounds(app: &PhotocraftApp) -> Option<[i32; 4]> {
     (!b.is_empty()).then_some([b.x0, b.y0, b.x1, b.y1])
 }
 
+/// inbox에 지목 job을 만들고 참조이미지를 붙인다. jobId가 없는 성공
+/// 응답은 실패로 본다: job 없이 Mark 파란 표시만 켜지면 사용자는
+/// 지목된 줄 알지만 에이전트에게는 아무것도 안 간 상태가 된다.
+fn create_mark_job(app: &mut PhotocraftApp, ctx: &egui::Context, shared: &Arc<Mutex<StripState>>) -> Result<(String, String), String> {
+    let out = crate::menus::invoke(
+        app,
+        ctx,
+        "edit.markForAgent",
+        serde_json::json!({"agentName": "일먕이", "panelLanguage": crate::i18n::current().code(), "imageBackend": crate::agent_status::load_image_backend()}),
+    )
+    .map_err(|e| e.to_string())?;
+    let job_id = out
+        .get("jobId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "Mark failed: no job was created in the inbox.".to_owned())?
+        .to_owned();
+    let references = shared.lock().map(|mut st| st.doc().references.clone()).unwrap_or_default();
+    let mut note = String::new();
+    match crate::agent_status::attach_references(&job_id, &references) {
+        Ok(n) if n > 0 => note += &format!(" {n} reference image(s) attached."),
+        Ok(_) => {}
+        Err(e) => note += &format!(" Reference images could not be attached: {e}"),
+    }
+    Ok((job_id, note))
+}
+
 fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let doc = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
     let shared = state(ctx);
     if let (Some((id, _)), Ok(mut st)) = (&doc, shared.lock()) {
         st.active_doc_id = *id;
     }
-    let (speech, last_job_id, last_bounds, already_marked) = shared
+    let (speech, speech_job_id, last_job_id, last_bounds, already_marked) = shared
         .lock()
         .map(|mut st| {
-            (st.doc().speech_armed, st.doc().last_job_id.clone(), st.doc().last_job_bounds, st.doc().marked_doc.is_some() && st.doc().marked_doc == doc)
+            (
+                st.doc().speech_armed,
+                st.doc().speech_job_id.clone(),
+                st.doc().last_job_id.clone(),
+                st.doc().last_job_bounds,
+                st.doc().marked_doc.is_some() && st.doc().marked_doc == doc,
+            )
         })
         .unwrap_or_default();
+    let last_state = last_job_id.as_deref().and_then(crate::agent_status::job_state);
+    // Text area만으로 만든 지목은 이미 지목된 상태다. 습관대로 Mark를
+    // 또 눌러도 취소되거나 중복 지목이 생기지 않는다. 취소는 Text area
+    // 버튼을 다시 누른다.
+    if already_marked && !speech && speech_job_id.is_some() && speech_job_id == last_job_id && last_state.as_deref() == Some("marked") {
+        app.ui.status = "Already marked. Give the text in the chat, or press Text area again to clear this mark.".into();
+        app.ui.status_error = false;
+        return;
+    }
     // Marked 상태에서 다시 누르면 해제한다. 아직 안 집어간 지목은
     // 취소해 에이전트가 옛 지목을 처리하지 않게 한다.
-    if already_marked && !speech && last_job_id.as_deref().and_then(crate::agent_status::job_state).as_deref() == Some("marked") {
+    if already_marked && !speech && last_state.as_deref() == Some("marked") {
         if let Some(job_id) = &last_job_id {
             let _ = crate::agent_status::request_cancel(job_id);
         }
@@ -315,6 +361,7 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
             st.doc().marked_doc = None;
             st.doc().last_job_id = None;
             st.doc().last_job_bounds = None;
+            st.doc().speech_job_id = None;
         }
         app.ui.status = "Mark cleared.".into();
         app.ui.status_error = false;
@@ -326,14 +373,20 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     // 텍스트만 따로 할 때는 앞 작업이 끝난 뒤라 아래 새 지목으로 간다.
     if speech
         && let Some(job_id) = &last_job_id
-        && crate::agent_status::job_state(job_id).as_deref() == Some("marked")
+        && last_state.as_deref() == Some("marked")
         && let Some(text_bounds) = selection_bounds(app)
-        && Some(text_bounds) != last_bounds
     {
+        if Some(text_bounds) == last_bounds && speech_job_id.as_deref() == Some(job_id.as_str()) {
+            app.ui.status = "Text area already attached to the mark. Give the edit and the text together in the chat.".into();
+            app.ui.status_error = false;
+            return;
+        }
         match crate::agent_status::attach_text(job_id, Some(text_bounds)) {
             Ok(()) => {
                 if let Ok(mut st) = shared.lock() {
                     st.doc().speech_job_id = Some(job_id.clone());
+                    st.doc().speech_pending_bounds = None;
+                    st.doc().speech_pending_since = None;
                 }
                 app.ui.status = "Text area attached to the mark. Give the edit and the text together in the chat.".into();
                 app.ui.status_error = false;
@@ -342,46 +395,37 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
         }
         return;
     }
-    match crate::menus::invoke(
-        app,
-        ctx,
-        "edit.markForAgent",
-        serde_json::json!({"agentName": "일먕이", "panelLanguage": crate::i18n::current().code(), "imageBackend": crate::agent_status::load_image_backend()}),
-    ) {
-        Ok(out) => {
-            let references = shared.lock().map(|mut st| st.doc().references.clone()).unwrap_or_default();
-            let mut note = String::new();
-            if let Some(job_id) = out.get("jobId").and_then(serde_json::Value::as_str) {
-                match crate::agent_status::attach_references(job_id, &references) {
-                    Ok(n) if n > 0 => note += &format!(" {n} reference image(s) attached."),
-                    Ok(_) => {}
-                    Err(e) => note += &format!(" Reference images could not be attached: {e}"),
-                }
-                if speech {
-                    // 이 지목의 선택 영역 자체가 텍스트 자리다.
-                    match crate::agent_status::attach_text(job_id, selection_bounds(app)) {
-                        Ok(()) => {
-                            if let Ok(mut st) = shared.lock() {
-                                st.doc().speech_job_id = Some(job_id.to_owned());
-                                // Text area는 지목 한 번에 소비된다.
-                                // 다음 문서 지목에 붙어 새지 않게 끈다.
-                                st.doc().speech_armed = false;
-                            }
-                            note += " Text area marked: give the text in the chat. Text over a changed image: mark the edit and the text area together.";
+    match create_mark_job(app, ctx, &shared) {
+        Ok((job_id, mut note)) => {
+            let mut attach_failed = false;
+            if speech {
+                // 이 지목의 선택 영역 자체가 텍스트 자리다.
+                match crate::agent_status::attach_text(&job_id, selection_bounds(app)) {
+                    Ok(()) => {
+                        if let Ok(mut st) = shared.lock() {
+                            st.doc().speech_job_id = Some(job_id.clone());
+                            // Text area는 지목 한 번에 소비된다.
+                            // 다음 문서 지목에 붙어 새지 않게 끈다.
+                            st.doc().speech_armed = false;
+                            st.doc().speech_pending_bounds = None;
+                            st.doc().speech_pending_since = None;
                         }
-                        Err(e) => note += &format!(" Text area could not be marked: {e}"),
+                        note += " Text area marked: give the text in the chat. Text over a changed image: mark the edit and the text area together.";
                     }
-                }
-                if let Ok(mut st) = shared.lock() {
-                    st.doc().last_job_id = Some(job_id.to_owned());
-                    st.doc().last_job_bounds = selection_bounds(app);
+                    Err(e) => {
+                        // 붙이기에 실패하면 Text area 지정을 소비하지 않는다.
+                        attach_failed = true;
+                        note += &format!(" Text area could not be marked: {e}");
+                    }
                 }
             }
             if let Ok(mut st) = shared.lock() {
+                st.doc().last_job_id = Some(job_id);
+                st.doc().last_job_bounds = selection_bounds(app);
                 st.doc().marked_doc = doc;
             }
             app.ui.status = format!("Marked. Tell Muse what to do in the chat.{note}");
-            app.ui.status_error = false;
+            app.ui.status_error = attach_failed;
         }
         Err(e) => crate::notices::error(app, e),
     }
@@ -621,42 +665,152 @@ fn icon_button(ui: &mut egui::Ui, width: f32, cell: f32, enabled: bool, active: 
     resp
 }
 
-/// Text area 켜기/끄기. 켜는 순간 이미 선택해 둔 텍스트 자리가 있으면
-/// 아직 안 집어간 편집 지목에 바로 붙인다 (순서 독립).
-fn toggle_text_area(app: &mut PhotocraftApp, shared: &Arc<Mutex<StripState>>) {
-    let armed = shared
+/// Text area 버튼을 눌렀을 때 할 일. 표시 전이는 이 결정 하나로 정해진다.
+/// - 영역이 확정돼 있으면 그 자리로 바로 지목한다 (Mark를 또 누를 필요 없음).
+/// - 영역이 없으면 켜 두고 선택이 확정되는 순간 지목한다. 다시 누르면 취소.
+/// - 편집+텍스트로 붙은 상태(armed + speech_job)에서 다시 누르면 텍스트만 뗀다.
+/// - 텍스트만 지목된 상태(!armed + speech_job)에서 다시 누르면 지목을 취소한다.
+#[derive(Debug, PartialEq, Eq)]
+enum TextAreaClick {
+    Arm,
+    Disarm,
+    MarkNow,
+    DetachText,
+    ClearTextMark,
+}
+
+fn text_area_click(armed: bool, has_selection: bool, has_speech_job: bool) -> TextAreaClick {
+    match (armed, has_speech_job) {
+        (true, true) => TextAreaClick::DetachText,
+        (true, false) => TextAreaClick::Disarm,
+        (false, true) => TextAreaClick::ClearTextMark,
+        (false, false) if has_selection => TextAreaClick::MarkNow,
+        (false, false) => TextAreaClick::Arm,
+    }
+}
+
+/// 확정된 텍스트 자리로 지목한다. 같은 문서에 아직 안 집어간 편집 지목이
+/// 있으면 새 job을 만들지 않고 그 지목에 붙인다 (편집+텍스트 합집합,
+/// 두 버튼 다 파란색). 없으면 textBounds가 실린 새 지목을 만들고
+/// Text area는 소비돼 꺼지고 Mark만 파랗게 남는다 (텍스트만 지목).
+/// 실패하면 지정을 소비하지 않아 표시와 선택이 남는다.
+fn mark_text_area(app: &mut PhotocraftApp, ctx: &egui::Context, shared: &Arc<Mutex<StripState>>, text_bounds: [i32; 4]) {
+    let doc = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
+    let (last_job_id, last_bounds, already_marked) = shared
         .lock()
-        .map(|mut st| {
-            st.doc().speech_armed = !st.doc().speech_armed;
-            if !st.doc().speech_armed {
+        .map(|mut st| (st.doc().last_job_id.clone(), st.doc().last_job_bounds, st.doc().marked_doc.is_some() && st.doc().marked_doc == doc))
+        .unwrap_or_default();
+    if already_marked
+        && let Some(job_id) = &last_job_id
+        && crate::agent_status::job_state(job_id).as_deref() == Some("marked")
+        && Some(text_bounds) != last_bounds
+    {
+        match crate::agent_status::attach_text(job_id, Some(text_bounds)) {
+            Ok(()) => {
+                if let Ok(mut st) = shared.lock() {
+                    st.doc().speech_armed = true;
+                    st.doc().speech_job_id = Some(job_id.clone());
+                    st.doc().speech_pending_bounds = None;
+                    st.doc().speech_pending_since = None;
+                }
+                app.ui.status = "Text area attached to the mark. Give the edit and the text together in the chat.".into();
+                app.ui.status_error = false;
+            }
+            Err(e) => crate::notices::error(app, e),
+        }
+        return;
+    }
+    match create_mark_job(app, ctx, shared) {
+        Ok((job_id, note)) => match crate::agent_status::attach_text(&job_id, Some(text_bounds)) {
+            Ok(()) => {
+                if let Ok(mut st) = shared.lock() {
+                    st.doc().marked_doc = doc;
+                    st.doc().last_job_id = Some(job_id.clone());
+                    st.doc().last_job_bounds = selection_bounds(app);
+                    st.doc().speech_job_id = Some(job_id);
+                    // Text area는 지목 한 번에 소비된다.
+                    st.doc().speech_armed = false;
+                    st.doc().speech_pending_bounds = None;
+                    st.doc().speech_pending_since = None;
+                }
+                app.ui.status = format!("Text area marked. Give the text in the chat.{note}");
+                app.ui.status_error = false;
+            }
+            Err(e) => {
+                // job은 생겼지만 textBounds가 안 실렸다. 지정을 소비하지
+                // 않고 오류를 그대로 보여준다.
+                if let Ok(mut st) = shared.lock() {
+                    st.doc().marked_doc = doc;
+                    st.doc().last_job_id = Some(job_id);
+                    st.doc().last_job_bounds = selection_bounds(app);
+                }
+                crate::notices::error(app, format!("Text area could not be marked: {e}"));
+            }
+        },
+        Err(e) => crate::notices::error(app, e),
+    }
+}
+
+/// Text area 버튼. 영역을 선택해 둔 상태면 그 자리로 바로 지목되고,
+/// 영역이 없으면 켜 둔 채 선택이 확정되는 순간 지목된다
+/// (show_in_column이 선택 안정을 보고 mark_text_area를 부른다).
+fn toggle_text_area(app: &mut PhotocraftApp, ctx: &egui::Context, shared: &Arc<Mutex<StripState>>) {
+    let (armed, speech_job_id, last_job_id) =
+        shared.lock().map(|mut st| (st.doc().speech_armed, st.doc().speech_job_id.clone(), st.doc().last_job_id.clone())).unwrap_or_default();
+    let speech_job_active = speech_job_id.as_deref().and_then(crate::agent_status::job_state).as_deref() == Some("marked");
+    match text_area_click(armed, selection_bounds(app).is_some(), speech_job_active) {
+        TextAreaClick::MarkNow => {
+            if let Some(bounds) = selection_bounds(app) {
+                mark_text_area(app, ctx, shared, bounds);
+            }
+        }
+        TextAreaClick::Arm => {
+            if let Ok(mut st) = shared.lock() {
+                st.doc().speech_armed = true;
+                st.doc().speech_pending_bounds = None;
+                st.doc().speech_pending_since = None;
+            }
+            app.ui.status = "Text area on. Select where the text goes and it is marked right away; give the text in the chat.".into();
+            app.ui.status_error = false;
+        }
+        TextAreaClick::Disarm => {
+            if let Ok(mut st) = shared.lock() {
+                st.doc().speech_armed = false;
+                st.doc().speech_pending_bounds = None;
+                st.doc().speech_pending_since = None;
+            }
+            app.ui.status = "Text area off.".into();
+            app.ui.status_error = false;
+        }
+        TextAreaClick::DetachText => {
+            if let Some(job_id) = &speech_job_id {
+                let _ = crate::agent_status::detach_text(job_id);
+            }
+            if let Ok(mut st) = shared.lock() {
+                st.doc().speech_armed = false;
+                st.doc().speech_job_id = None;
+                st.doc().speech_pending_bounds = None;
+                st.doc().speech_pending_since = None;
+            }
+            app.ui.status = "Text area detached. The edit mark stays.".into();
+            app.ui.status_error = false;
+        }
+        TextAreaClick::ClearTextMark => {
+            if let Some(job_id) = &speech_job_id {
+                let _ = crate::agent_status::request_cancel(job_id);
+            }
+            if let Ok(mut st) = shared.lock() {
+                if speech_job_id == last_job_id {
+                    st.doc().marked_doc = None;
+                    st.doc().last_job_id = None;
+                    st.doc().last_job_bounds = None;
+                }
                 st.doc().speech_job_id = None;
             }
-            st.doc().speech_armed
-        })
-        .unwrap_or(false);
-    let attached = if armed {
-        let (job_id, last_bounds) = shared.lock().map(|mut st| (st.doc().last_job_id.clone(), st.doc().last_job_bounds)).unwrap_or_default();
-        match (job_id, selection_bounds(app)) {
-            (Some(job_id), Some(text_bounds)) if Some(text_bounds) != last_bounds && crate::agent_status::job_state(&job_id).as_deref() == Some("marked") => {
-                let ok = crate::agent_status::attach_text(&job_id, Some(text_bounds)).is_ok();
-                if ok && let Ok(mut st) = shared.lock() {
-                    st.doc().speech_job_id = Some(job_id);
-                }
-                ok
-            }
-            _ => false,
+            app.ui.status = "Text mark cleared.".into();
+            app.ui.status_error = false;
         }
-    } else {
-        false
-    };
-    app.ui.status = if attached {
-        "Text area attached to the mark. Give the edit and the text together in the chat.".into()
-    } else if armed {
-        "Text area on. Select where the text goes, press Mark, then give the text in the chat.".into()
-    } else {
-        "Text area off.".into()
-    };
-    app.ui.status_error = false;
+    }
 }
 
 /// 아홉 버튼을 기존 아이콘 열 안에 그린다. `column`은 도크가 배치한
@@ -707,6 +861,45 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
     if marked || character_marked || speech_armed_now {
         // 에이전트가 받는 순간 표시를 끄게 주기적으로 다시 그린다.
         ctx.request_repaint_after(std::time::Duration::from_millis(700));
+    }
+    // Text area를 먼저 켠 경우: 선택이 확정되는 순간 그 자리로 바로
+    // 지목한다. 드래그 중(포인터 눌림)에는 만들지 않고, 선택이 잠시
+    // 안정된 뒤에 만든다. 영역 없는 단순 클릭만으로 빈 지목이 생기지 않는다.
+    let pending_text_bounds = {
+        let armed_waiting = shared.lock().map(|mut st| st.doc().speech_armed && st.doc().speech_job_id.is_none()).unwrap_or(false);
+        if armed_waiting {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            let pointer_down = ctx.input(|i| i.pointer.any_down());
+            match (selection_bounds(app), pointer_down) {
+                (Some(bounds), false) => {
+                    let settled = shared
+                        .lock()
+                        .map(|mut st| {
+                            if st.doc().speech_pending_bounds == Some(bounds) {
+                                st.doc().speech_pending_since.is_some_and(|at| at.elapsed() >= std::time::Duration::from_millis(700))
+                            } else {
+                                st.doc().speech_pending_bounds = Some(bounds);
+                                st.doc().speech_pending_since = Some(std::time::Instant::now());
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    settled.then_some(bounds)
+                }
+                _ => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.doc().speech_pending_bounds = None;
+                        st.doc().speech_pending_since = None;
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(bounds) = pending_text_bounds {
+        mark_text_area(app, &ctx, &shared, bounds);
     }
     let has_doc = active.is_some();
     let (ref_count, reference_open, speech_armed, comfy_open, character_open, bridge_open) = shared
@@ -789,10 +982,10 @@ Mark the selected area for Muse. Give the instruction in the chat. Click again w
     register_tip(
         &ctx,
         text_resp.rect,
-        "Text area\nSelect where the text goes (place and size), turn this on, press Mark, then give the text in the chat. It only marks the place; no speech bubble is drawn unless you ask for one.",
+        "Text area\nSelect where the text goes (place and size), then press this: the place is marked right away, no Mark press needed. Or turn this on first and select; it marks when the selection settles. Give the text in the chat. Press again to clear. It only marks the place; no speech bubble is drawn unless you ask for one.",
     );
     if text_resp.clicked() {
-        toggle_text_area(app, &shared);
+        toggle_text_area(app, &ctx, &shared);
     }
 
     // 캐릭터시트: 누르면 선택 패널이 열리고, Mark character로 지목한다.
@@ -1563,6 +1756,21 @@ mod tests {
         }
         assert!(!mark_received(Some("marked")), "marked keeps the blue mark");
         assert!(!mark_received(None));
+    }
+
+    #[test]
+    fn text_area_click_marks_without_a_mark_press() {
+        // 영역을 선택해 둔 상태: Text area만으로 바로 지목된다.
+        assert_eq!(text_area_click(false, true, false), TextAreaClick::MarkNow);
+        // 영역이 없으면 켜 두고 선택 확정을 기다린다 (빈 지목 없음).
+        assert_eq!(text_area_click(false, false, false), TextAreaClick::Arm);
+        // 켜 둔 상태에서 다시 누르면 취소.
+        assert_eq!(text_area_click(true, false, false), TextAreaClick::Disarm);
+        assert_eq!(text_area_click(true, true, false), TextAreaClick::Disarm);
+        // 편집+텍스트로 붙은 상태: 다시 누르면 텍스트만 뗀다.
+        assert_eq!(text_area_click(true, true, true), TextAreaClick::DetachText);
+        // 텍스트만 지목된 상태: 다시 누르면 지목을 취소한다.
+        assert_eq!(text_area_click(false, true, true), TextAreaClick::ClearTextMark);
     }
 
     #[test]
