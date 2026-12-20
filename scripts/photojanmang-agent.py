@@ -13,6 +13,13 @@ result.json의 layerName으로 레이어를 만든다.
   # 뒤 지시가 와도 앞 지시가 대체되지 않고 순서대로 처리된다.
   photojanmang-agent.py --exchange D:\\muse1\\photojanmang --claim \
       --prompt "Add red-tinted sunglasses over her eyes" --label "선글라스"
+  # SSH 명령줄에서 한국어가 깨질 수 있으면 UTF-8 base64로 넘긴다.
+  # (프롬프트에 "야호!" 같은 한국어 문구가 들어갈 때 특히)
+  photojanmang-agent.py --claim --prompt-b64 <base64> --label-b64 <base64>
+  # 기본 claim 가드: 24시간 넘은 옛 지목과 character_sheet 지목은
+  # 집지 않는다. 옛 지목은 --job, 캐릭터시트는 --kind character_sheet를
+  # 명시할 때만 claim된다. 집을 새 지목이 없으면 큐에 실패 항목을
+  # 남기지 않고 "no new mark" 오류로 끝난다.
   # 기록된 지시를 큐 순서대로 하나씩 처리한다
   photojanmang-agent.py --process-queue
   # 다른 후보 뽑기 (시드 변경 재시도, 같은 output 폴더를 덮어쓰되
@@ -2081,18 +2088,63 @@ def load_retry_request(exchange, job_dir, meta, args):
     return {}
 
 
-def select_latest(jobs, states, document="", kind=""):
+# 기본 claim이 집을 수 있는 지목의 최대 나이. 지목하고 지시하는 흐름은
+# 보통 몇 분 안에 끝나므로, 하루 넘게 marked로 남은 지목은 잔재로 본다.
+# 옛 지목을 정말 처리하려면 --job으로 명시한다 (2026-12-20 실기:
+# 새 지목이 없는데 하루 넘은 character_sheet 잔재를 집어 잘못 생성 시작).
+CLAIM_MAX_MARK_AGE_MS = 24 * 60 * 60 * 1000
+
+
+def select_latest(jobs, states, document="", kind="", max_age_ms=None,
+                  now=None, instruction=""):
     """조건에 맞는 가장 최근 지목. 옛 marked 잔재가 큐를 막지 않게
     claim 기본값은 오래된 지목이 아니라 최신 지목이다. 문서·종류를
-    주면 그 문서·종류의 최신 지목만 집는다."""
+    주면 그 문서·종류의 최신 지목만 집는다.
+
+    가드:
+    - kind를 명시하지 않으면 character_sheet 지목은 집지 않는다.
+      일반 편집·텍스트 지시가 캐릭터시트 잔재를 집으면 안 된다.
+    - max_age_ms를 주면 그보다 오래된 지목은 집지 않는다.
+    - 이미 claim된(queued) 지목은 같은 지시의 재claim일 때만 집는다.
+      새 지목 없이 온 다른 지시가 처리 중인 지목을 덮으면 안 된다.
+    """
     candidates = [j for j in jobs if j[1].get("state") in states]
+    candidates = [j for j in candidates
+                  if j[1].get("state") != "queued"
+                  or (instruction
+                      and j[1].get("instruction") == instruction)]
     if document:
         candidates = [j for j in candidates
                       if j[1].get("documentName") == document]
     if kind:
         candidates = [j for j in candidates
                       if str(j[1].get("kind") or "") == kind]
+    else:
+        candidates = [j for j in candidates
+                      if str(j[1].get("kind") or "") != "character_sheet"]
+    if max_age_ms is not None:
+        cutoff = (now if now is not None else now_ms()) - max_age_ms
+        candidates = [j for j in candidates
+                      if (j[1].get("createdAtMs") or 0) >= cutoff]
     return candidates[-1:] if candidates else []
+
+
+def no_new_mark_error():
+    """집을 새 지목이 없을 때의 오류. 큐에 실패 항목을 남기지 않고
+    이 오류로 끝난다. 에이전트는 사용자에게 지목해 달라고 말해야 한다."""
+    return {"state": "failed", "errorCode": "no_new_mark",
+            "error": "no new mark to claim; ask the user to mark an "
+                     "area in the editor first (old marks and "
+                     "character_sheet marks are only claimed when "
+                     "named with --job / --kind character_sheet)"}
+
+
+def decode_b64_text(value, flag):
+    """SSH 명령줄에서 한국어가 깨지는 것을 피하는 UTF-8 base64 입력."""
+    try:
+        return base64.b64decode(value, validate=True).decode("utf-8")
+    except Exception:
+        raise JobError(f"{flag} is not valid base64 UTF-8 text")
 
 
 def process_instruction_queue(exchange, args):
@@ -2166,6 +2218,12 @@ def main():
                          "in the instruction queue with its mark.")
     ap.add_argument("--label", action="append", default=[],
                     help="User's own words for the layer name, paired with --prompt")
+    ap.add_argument("--prompt-b64", action="append", default=[],
+                    help="--prompt as base64 UTF-8; use over SSH so Korean "
+                         "text in the instruction is not mangled")
+    ap.add_argument("--label-b64", action="append", default=[],
+                    help="--label as base64 UTF-8; use over SSH so the "
+                         "Korean layer label is not mangled")
     ap.add_argument("--prompts-file", default="",
                     help="JSON list of strings/{prompt,label} or one instruction per line")
     ap.add_argument("--job", action="append", default=[],
@@ -2220,9 +2278,24 @@ def main():
                     help="remove a stale processing lock for --job before running")
     args = ap.parse_args()
     exchange = Path(args.exchange)
+    # Windows 콘솔 기본 인코딩에서 한국어 출력이 깨지지 않게 한다.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
 
     prompts = list(args.prompt)
     labels = list(args.label)
+    try:
+        prompts += [decode_b64_text(v, "--prompt-b64")
+                    for v in args.prompt_b64]
+        labels += [decode_b64_text(v, "--label-b64")
+                   for v in args.label_b64]
+    except JobError as e:
+        print(json.dumps({"state": "failed", "error": str(e)},
+                         ensure_ascii=False))
+        return 1
     if args.prompts_file:
         text = Path(args.prompts_file).read_text(encoding="utf-8-sig")
         try:
@@ -2280,10 +2353,13 @@ def main():
         elif args.retry:
             selected = select_latest(
                 jobs, ("done", "imported", "failed", "queued"),
-                args.document, args.kind)
+                args.document, args.kind,
+                instruction=prompts[0] if prompts else "")
         else:
-            selected = select_latest(jobs, ("marked", "queued"),
-                                     args.document, args.kind)
+            selected = select_latest(
+                jobs, ("marked", "queued"), args.document, args.kind,
+                max_age_ms=CLAIM_MAX_MARK_AGE_MS,
+                instruction=prompts[0] if prompts else "")
             if len(prompts) > 1:
                 # 여러 지시를 한 번에 claim하면 최근 지목부터 거꾸로
                 # 짝짓지 않는다. --job으로 명시해야 순서가 안 꼬인다.
@@ -2294,11 +2370,8 @@ def main():
                     ensure_ascii=False))
                 return 1
         if not selected:
-            print(json.dumps(
-                {"state": "failed",
-                 "error": "no marked job to claim; ask the user to mark "
-                          "an area in the editor first"},
-                ensure_ascii=False))
+            # 큐에 실패 항목을 남기지 않는다. 새 지목이 없다는 것만 알린다.
+            print(json.dumps(no_new_mark_error(), ensure_ascii=False))
             return 1
         failures = 0
         for index, (job_dir, meta) in enumerate(selected):
@@ -2347,10 +2420,13 @@ def main():
         elif args.retry:
             selected = select_latest(
                 jobs, ("done", "imported", "failed", "queued"),
-                args.document, args.kind)
+                args.document, args.kind,
+                instruction=prompts[0] if prompts else "")
         else:
-            selected = select_latest(jobs, ("marked", "queued"),
-                                     args.document, args.kind)
+            selected = select_latest(
+                jobs, ("marked", "queued"), args.document, args.kind,
+                max_age_ms=CLAIM_MAX_MARK_AGE_MS,
+                instruction=prompts[0] if prompts else "")
             if len(prompts) > 1 and not args.job:
                 print(json.dumps(
                     {"state": "failed",
@@ -2359,11 +2435,7 @@ def main():
                     ensure_ascii=False))
                 return 1
         if not selected:
-            print(json.dumps(
-                {"state": "failed",
-                 "error": "no marked job; ask the user to mark an area "
-                          "in the editor first"},
-                ensure_ascii=False))
+            print(json.dumps(no_new_mark_error(), ensure_ascii=False))
             return 1
         if len(prompts) > len(selected):
             print(json.dumps(

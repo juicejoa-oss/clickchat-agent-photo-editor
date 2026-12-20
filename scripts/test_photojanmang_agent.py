@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """photojanmang-agent.py 그래프 생성 테스트 (ComfyUI 없이 돈다)."""
+import base64
+import contextlib
 import importlib.util
+import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
     "photojanmang_agent", Path(__file__).with_name("photojanmang-agent.py"))
@@ -225,6 +230,113 @@ class CharacterSheetTest(unittest.TestCase):
             selected = agent.select_latest(jobs, ("marked", "queued"),
                                            document="a.png")
             self.assertEqual(selected[0][1]["id"], "mark-old")
+
+    def test_claim_guard_refuses_old_and_character_sheet_marks(self):
+        # 2026-12-20 실기: 새 지목 없이 온 텍스트 지시가 하루 넘은
+        # character_sheet 잔재를 집어 잘못된 생성이 시작됐다.
+        with tempfile.TemporaryDirectory() as tmp:
+            exchange = Path(tmp)
+            now = agent.now_ms()
+            day = 24 * 60 * 60 * 1000
+            self.make_mark(exchange, "mark-old", created=now - day - 1000)
+            self.make_mark(exchange, "mark-sheet", created=now - 1000,
+                           kind="character_sheet")
+            jobs = agent.list_jobs(exchange)
+            # 기본 claim: 옛 지목도 캐릭터시트도 집지 않는다.
+            self.assertEqual(
+                agent.select_latest(jobs, ("marked", "queued"),
+                                    max_age_ms=agent.CLAIM_MAX_MARK_AGE_MS,
+                                    now=now),
+                [])
+            # --kind character_sheet를 명시하면 캐릭터시트를 집는다.
+            selected = agent.select_latest(
+                jobs, ("marked", "queued"), kind="character_sheet",
+                max_age_ms=agent.CLAIM_MAX_MARK_AGE_MS, now=now)
+            self.assertEqual(selected[0][1]["id"], "mark-sheet")
+            # 새 일반 지목이 생기면 그걸 집는다.
+            self.make_mark(exchange, "mark-new", created=now)
+            jobs = agent.list_jobs(exchange)
+            selected = agent.select_latest(
+                jobs, ("marked", "queued"),
+                max_age_ms=agent.CLAIM_MAX_MARK_AGE_MS, now=now)
+            self.assertEqual(selected[0][1]["id"], "mark-new")
+            # 문서 필터가 안 맞으면 집지 않는다.
+            self.assertEqual(
+                agent.select_latest(jobs, ("marked", "queued"),
+                                    document="other.png",
+                                    max_age_ms=agent.CLAIM_MAX_MARK_AGE_MS,
+                                    now=now),
+                [])
+
+    def test_claim_guard_queued_mark_only_for_same_instruction(self):
+        # 처리 중인 지목을 새 지목 없는 다른 지시가 덮으면 안 된다.
+        with tempfile.TemporaryDirectory() as tmp:
+            exchange = Path(tmp)
+            now = agent.now_ms()
+            job_dir, meta = self.make_mark(exchange, "mark-1", created=now)
+            agent.claim_only(exchange, job_dir, meta,
+                             instruction="change outfit", label="의상 변경")
+            jobs = agent.list_jobs(exchange)
+            self.assertEqual(
+                agent.select_latest(jobs, ("marked", "queued"),
+                                    max_age_ms=agent.CLAIM_MAX_MARK_AGE_MS,
+                                    now=now, instruction="add text"),
+                [])
+            selected = agent.select_latest(
+                jobs, ("marked", "queued"),
+                max_age_ms=agent.CLAIM_MAX_MARK_AGE_MS, now=now,
+                instruction="change outfit")
+            self.assertEqual(selected[0][1]["id"], "mark-1")
+
+    def run_main(self, argv):
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(out):
+            code = agent.main()
+        return code, out.getvalue()
+
+    def test_claim_without_new_mark_fails_without_queue_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exchange = Path(tmp)
+            now = agent.now_ms()
+            day = 24 * 60 * 60 * 1000
+            self.make_mark(exchange, "mark-sheet", created=now - day - 1000,
+                           kind="character_sheet")
+            code, out = self.run_main(
+                ["photojanmang-agent.py", "--exchange", str(exchange),
+                 "--claim", "--prompt", "add text", "--label", "글씨"])
+            self.assertEqual(code, 1)
+            result = json.loads(out.strip())
+            self.assertEqual(result["errorCode"], "no_new_mark")
+            # 큐에 실패 항목이 남지 않는다.
+            self.assertFalse((exchange / agent.QUEUE_FILE).exists())
+            job = json.loads((exchange / "inbox" / "mark-sheet"
+                              / "job.json").read_text())
+            self.assertEqual(job["state"], "marked")
+
+    def test_claim_b64_keeps_korean_prompt_and_label(self):
+        # SSH 명령줄에서 한국어가 깨지지 않게 base64로 넘긴다.
+        with tempfile.TemporaryDirectory() as tmp:
+            exchange = Path(tmp)
+            self.make_mark(exchange, "mark-1", created=agent.now_ms())
+            prompt = 'Add the exact Korean text "야호!" in yellow letters'
+            label = "야호 노란 글씨"
+            code, out = self.run_main(
+                ["photojanmang-agent.py", "--exchange", str(exchange),
+                 "--claim",
+                 "--prompt-b64",
+                 base64.b64encode(prompt.encode()).decode(),
+                 "--label-b64",
+                 base64.b64encode(label.encode()).decode()])
+            self.assertEqual(code, 0, out)
+            entries = agent.queued_entries(exchange)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["instruction"], prompt)
+            self.assertEqual(entries[0]["label"], label)
+            # 큐 파일 자체에도 한국어가 온전히 기록된다.
+            raw = (exchange / agent.QUEUE_FILE).read_text(encoding="utf-8")
+            self.assertIn("야호!", raw)
+            self.assertIn(label, raw)
 
     def test_hand_made_mark_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
