@@ -18,6 +18,7 @@
 //! (네이티브 자식 창) 아래로 들어가 가려지는 일을 피한다. 툴팁은 버튼
 //! 왼쪽 아래로 펼치고, 웹뷰 스트립이 열려 있으면 그 왼쪽에서 끝난다.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -68,52 +69,42 @@ fn apply_two_step(steps: &mut u32, before: &mut Option<u32>, active: bool) {
     }
 }
 
-#[derive(Default)]
-struct StripState {
-    /// 지목한 문서 (id, 경로). 활성 문서가 이것과 달라지면 Marked 표시를 끈다.
+/// 문서별 지목 상태. 문서를 넘나들며 연속 지목해도 마지막 지목이
+/// 앞 문서를 덮지 않고, Text area·참조이미지가 다음 문서로 새지 않는다.
+#[derive(Default, Clone)]
+struct DocStripState {
     marked_doc: Option<(u64, Option<String>)>,
-    /// 참조이미지 슬롯 4개 (image1..image4): (파일 이름, 바이트).
     references: [Option<(String, Vec<u8>)>; 4],
-    /// 슬롯별 작은 미리보기 텍스처 캐시 (내용 키, 텍스처). 디코딩에
-    /// 실패한 이미지는 None으로 캐시해 매 프레임 다시 시도하지 않는다.
-    reference_thumbs: [Option<(u64, Option<egui::TextureHandle>)>; 4],
-    /// 마지막으로 참조로 받은 드롭 (경로들, 시각). 같은 드롭이 egui
-    /// dropped_files와 런타임 OsFiles 타깃으로 두 번 배달되므로,
-    /// 두 번째 배달은 문서로 열지 않고 여기서 걸러낸다.
-    last_reference_drop: Option<(Vec<PathBuf>, std::time::Instant)>,
-    reference_open: bool,
-    /// 참조 패널 슬롯들의 드롭 영역 (프레임 시작 시 드롭 가로채기가 쓴다).
-    reference_rects: [Option<egui::Rect>; 4],
-    reference_panel_rect: Option<egui::Rect>,
-    /// 텍스트 위치 모드: 선택 영역이 글자를 넣을 자리·크기다.
-    /// 진짜 만화 말풍선을 그리는 도구가 아니다.
     speech_armed: bool,
-    /// Text area가 붙은 작업. 그 작업이 끝나면 파란 표시를 원래대로
-    /// 돌린다 (Mark 표시 복귀와 같은 규칙). 작업 없이 미리 켜 둔
-    /// Text area는 건드리지 않는다.
     speech_job_id: Option<String>,
     last_job_id: Option<String>,
-    /// Mark 표시를 끄기 위해 마지막 작업 상태를 마지막으로 확인한 시각.
-    /// 매 프레임 파일을 읽지 않도록 간격을 둔다.
-    mark_checked_at: Option<std::time::Instant>,
     last_job_bounds: Option<[i32; 4]>,
+    character_marked_doc: Option<(u64, Option<String>)>,
+    character_job_id: Option<String>,
+}
+
+#[derive(Default)]
+struct StripState {
+    /// 문서 id별 지목·텍스트·참조 상태.
+    docs: HashMap<u64, DocStripState>,
+    /// 지금 보고 있는 문서 id (show_in_column이 매 프레임 갱신).
+    active_doc_id: u64,
+    /// 슬롯별 작은 미리보기 텍스처 캐시 (내용 키, 텍스처).
+    reference_thumbs: [Option<(u64, Option<egui::TextureHandle>)>; 4],
+    last_reference_drop: Option<(Vec<PathBuf>, std::time::Instant)>,
+    reference_open: bool,
+    reference_rects: [Option<egui::Rect>; 4],
+    reference_panel_rect: Option<egui::Rect>,
+    mark_checked_at: Option<std::time::Instant>,
     character_open: bool,
-    /// 캐릭터시트 선택지. 0/빈 문자열은 기본값(16MP/Regular)이다.
     character_size: u32,
     character_body: String,
     character_head_to_toe: bool,
     character_close_ups: bool,
     character_expressions: bool,
-    /// 캐릭터시트 지목한 문서와 작업. 작업이 marked/queued/working인
-    /// 동안 Character 버튼이 파랗다. 결과는 새 문서로 열리므로 문서를
-    /// 바꿔도 표시는 작업이 끝날 때까지 유지한다.
-    character_marked_doc: Option<(u64, Option<String>)>,
-    character_job_id: Option<String>,
     character_panel_height: f32,
     comfy_open: bool,
     bridge_open: bool,
-    /// Agent image 선택: "comfyui"(기본) | "agent". Agent connect 패널에서
-    /// 고르고 comfy-settings.json에 저장돼 지목 job에 실린다.
     image_backend: String,
     image_backend_loaded: bool,
     bridge_panel_height: f32,
@@ -123,23 +114,28 @@ struct StripState {
     comfy_skin: bool,
     comfy_minimax_fast: bool,
     comfy_sampler: String,
-    /// MiniMax 텍스트 인코더: "int8"(기본) | "w4a8"(빠름).
     comfy_text_encoder: String,
     encoder_list_open: bool,
     comfy_scheduler: String,
     comfy_steps: u32,
-    /// 2스텝 LoRA를 켜기 전 Steps. 끄면 이 값으로 돌아간다.
     comfy_steps_before: Option<u32>,
     lora_list_open: bool,
     sampler_list_open: bool,
     scheduler_list_open: bool,
-    /// 열린 팝업 패널 영역. 그 위 스크롤이 캔버스로 새지 않게 막는다.
     panel_rect: Option<egui::Rect>,
-    /// 팝업이 화면 안에 다 들어오게 위치를 잡을 때 쓰는 직전 높이.
     comfy_panel_height: f32,
     reference_panel_height: f32,
-    /// 등록된 호버 툴팁 (버튼 rect, 문구). 매 프레임 다시 등록된다.
     tips: Vec<(egui::Rect, String)>,
+}
+
+impl StripState {
+    fn doc(&mut self) -> &mut DocStripState {
+        let id = self.active_doc_id;
+        self.docs.entry(id).or_default()
+    }
+    fn doc_for(&mut self, id: u64) -> &mut DocStripState {
+        self.docs.entry(id).or_default()
+    }
 }
 
 fn state(ctx: &egui::Context) -> Arc<Mutex<StripState>> {
@@ -219,22 +215,22 @@ pub fn take_reference_drop(ctx: &egui::Context, pos: Option<egui::Pos2>, paths: 
     }
     let start = pos
         .and_then(|pos| st.reference_rects.iter().position(|r| r.is_some_and(|r| r.contains(pos))))
-        .or_else(|| st.references.iter().position(|r| r.is_none()))
+        .or_else(|| st.doc().references.iter().position(|r| r.is_none()))
         .unwrap_or(0);
     let mut filled = false;
     for (offset, path) in paths.iter().take(4).enumerate() {
         let slot = (start + offset) % 4;
         let Ok(bytes) = std::fs::read(path) else { continue };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reference.png".into());
-        st.references[slot] = Some((name, bytes));
+        st.doc().references[slot] = Some((name, bytes));
         filled = true;
     }
     if filled {
         st.last_reference_drop = Some((paths.to_vec(), std::time::Instant::now()));
-        if let Some(job_id) = st.last_job_id.clone()
+        if let Some(job_id) = st.doc().last_job_id.clone()
             && crate::agent_status::job_state(&job_id).as_deref() == Some("marked")
         {
-            let refs = st.references.clone();
+            let refs = st.doc().references.clone();
             let _ = crate::agent_status::attach_references(&job_id, &refs);
         }
     }
@@ -300,9 +296,14 @@ fn selection_bounds(app: &PhotocraftApp) -> Option<[i32; 4]> {
 fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let doc = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
     let shared = state(ctx);
+    if let (Some((id, _)), Ok(mut st)) = (&doc, shared.lock()) {
+        st.active_doc_id = *id;
+    }
     let (speech, last_job_id, last_bounds, already_marked) = shared
         .lock()
-        .map(|st| (st.speech_armed, st.last_job_id.clone(), st.last_job_bounds, st.marked_doc.is_some() && st.marked_doc == doc))
+        .map(|mut st| {
+            (st.doc().speech_armed, st.doc().last_job_id.clone(), st.doc().last_job_bounds, st.doc().marked_doc.is_some() && st.doc().marked_doc == doc)
+        })
         .unwrap_or_default();
     // Marked 상태에서 다시 누르면 해제한다. 아직 안 집어간 지목은
     // 취소해 에이전트가 옛 지목을 처리하지 않게 한다.
@@ -311,9 +312,9 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
             let _ = crate::agent_status::request_cancel(job_id);
         }
         if let Ok(mut st) = shared.lock() {
-            st.marked_doc = None;
-            st.last_job_id = None;
-            st.last_job_bounds = None;
+            st.doc().marked_doc = None;
+            st.doc().last_job_id = None;
+            st.doc().last_job_bounds = None;
         }
         app.ui.status = "Mark cleared.".into();
         app.ui.status_error = false;
@@ -332,7 +333,7 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
         match crate::agent_status::attach_text(job_id, Some(text_bounds)) {
             Ok(()) => {
                 if let Ok(mut st) = shared.lock() {
-                    st.speech_job_id = Some(job_id.clone());
+                    st.doc().speech_job_id = Some(job_id.clone());
                 }
                 app.ui.status = "Text area attached to the mark. Give the edit and the text together in the chat.".into();
                 app.ui.status_error = false;
@@ -348,7 +349,7 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
         serde_json::json!({"agentName": "일먕이", "panelLanguage": crate::i18n::current().code(), "imageBackend": crate::agent_status::load_image_backend()}),
     ) {
         Ok(out) => {
-            let references = shared.lock().map(|st| st.references.clone()).unwrap_or_default();
+            let references = shared.lock().map(|mut st| st.doc().references.clone()).unwrap_or_default();
             let mut note = String::new();
             if let Some(job_id) = out.get("jobId").and_then(serde_json::Value::as_str) {
                 match crate::agent_status::attach_references(job_id, &references) {
@@ -361,7 +362,10 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     match crate::agent_status::attach_text(job_id, selection_bounds(app)) {
                         Ok(()) => {
                             if let Ok(mut st) = shared.lock() {
-                                st.speech_job_id = Some(job_id.to_owned());
+                                st.doc().speech_job_id = Some(job_id.to_owned());
+                                // Text area는 지목 한 번에 소비된다.
+                                // 다음 문서 지목에 붙어 새지 않게 끈다.
+                                st.doc().speech_armed = false;
                             }
                             note += " Text area marked: give the text in the chat. Text over a changed image: mark the edit and the text area together.";
                         }
@@ -369,12 +373,12 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
                     }
                 }
                 if let Ok(mut st) = shared.lock() {
-                    st.last_job_id = Some(job_id.to_owned());
-                    st.last_job_bounds = selection_bounds(app);
+                    st.doc().last_job_id = Some(job_id.to_owned());
+                    st.doc().last_job_bounds = selection_bounds(app);
                 }
             }
             if let Ok(mut st) = shared.lock() {
-                st.marked_doc = doc;
+                st.doc().marked_doc = doc;
             }
             app.ui.status = format!("Marked. Tell Muse what to do in the chat.{note}");
             app.ui.status_error = false;
@@ -390,6 +394,9 @@ fn mark(app: &mut PhotocraftApp, ctx: &egui::Context) {
 fn mark_character(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let doc = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
     let shared = state(ctx);
+    if let (Some((id, _)), Ok(mut st)) = (&doc, shared.lock()) {
+        st.active_doc_id = *id;
+    }
     let (size, body, head_to_toe, close_ups, expressions) = shared
         .lock()
         .map(|st| {
@@ -418,8 +425,8 @@ fn mark_character(app: &mut PhotocraftApp, ctx: &egui::Context) {
     match crate::menus::invoke(app, ctx, "edit.markForAgent", params) {
         Ok(out) => {
             if let Ok(mut st) = shared.lock() {
-                st.character_marked_doc = doc;
-                st.character_job_id = out.get("jobId").and_then(serde_json::Value::as_str).map(str::to_owned);
+                st.doc().character_marked_doc = doc;
+                st.doc().character_job_id = out.get("jobId").and_then(serde_json::Value::as_str).map(str::to_owned);
                 st.character_open = false;
             }
             app.ui.status = "Character marked. Tell Muse the background, unseen clothing or expressions in the chat, or just ask for the sheet.".into();
@@ -620,22 +627,20 @@ fn toggle_text_area(app: &mut PhotocraftApp, shared: &Arc<Mutex<StripState>>) {
     let armed = shared
         .lock()
         .map(|mut st| {
-            st.speech_armed = !st.speech_armed;
-            if !st.speech_armed {
-                st.speech_job_id = None;
+            st.doc().speech_armed = !st.doc().speech_armed;
+            if !st.doc().speech_armed {
+                st.doc().speech_job_id = None;
             }
-            st.speech_armed
+            st.doc().speech_armed
         })
         .unwrap_or(false);
     let attached = if armed {
-        let (job_id, last_bounds) = shared.lock().map(|st| (st.last_job_id.clone(), st.last_job_bounds)).unwrap_or_default();
+        let (job_id, last_bounds) = shared.lock().map(|mut st| (st.doc().last_job_id.clone(), st.doc().last_job_bounds)).unwrap_or_default();
         match (job_id, selection_bounds(app)) {
-            (Some(job_id), Some(text_bounds))
-                if Some(text_bounds) != last_bounds && crate::agent_status::job_state(&job_id).as_deref() == Some("marked") =>
-            {
+            (Some(job_id), Some(text_bounds)) if Some(text_bounds) != last_bounds && crate::agent_status::job_state(&job_id).as_deref() == Some("marked") => {
                 let ok = crate::agent_status::attach_text(&job_id, Some(text_bounds)).is_ok();
                 if ok && let Ok(mut st) = shared.lock() {
-                    st.speech_job_id = Some(job_id);
+                    st.doc().speech_job_id = Some(job_id);
                 }
                 ok
             }
@@ -666,30 +671,38 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
     let active = app.session.active().map(|st| (st.doc.id.0, st.path.clone()));
     let (marked, character_marked, speech_armed_now) = {
         let Ok(mut st) = shared.lock() else { return };
+        if let Some((id, _)) = &active {
+            st.active_doc_id = *id;
+        }
         // 에이전트가 명령을 받으면(queued/working) 지목 체크를 바로
         // 해제한다. 완료를 기다리면 다음 파일로 넘어가도 이전 지목
         // 표시가 남아 헷갈린다. Text area와 Character도 같은 규칙이다.
-        if st.marked_doc.is_some() || st.speech_job_id.is_some() || st.character_job_id.is_some() {
+        // 모든 문서의 지목을 확인한다: 다른 탭으로 넘어가 있어도
+        // 에이전트가 받은 지목의 체크는 풀려야 한다.
+        let any_marked = st.docs.values().any(|d| d.marked_doc.is_some() || d.speech_job_id.is_some() || d.character_job_id.is_some());
+        if any_marked {
             let due = st.mark_checked_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(700));
             if due {
                 st.mark_checked_at = Some(std::time::Instant::now());
                 let received = |job: &Option<String>| mark_received(job.as_deref().and_then(crate::agent_status::job_state).as_deref());
-                if received(&st.last_job_id) {
-                    st.marked_doc = None;
-                    st.last_job_id = None;
-                    st.last_job_bounds = None;
-                }
-                if received(&st.speech_job_id) {
-                    st.speech_armed = false;
-                    st.speech_job_id = None;
-                }
-                if received(&st.character_job_id) {
-                    st.character_marked_doc = None;
-                    st.character_job_id = None;
+                for doc_state in st.docs.values_mut() {
+                    if received(&doc_state.last_job_id) {
+                        doc_state.marked_doc = None;
+                        doc_state.last_job_id = None;
+                        doc_state.last_job_bounds = None;
+                    }
+                    if received(&doc_state.speech_job_id) {
+                        doc_state.speech_armed = false;
+                        doc_state.speech_job_id = None;
+                    }
+                    if received(&doc_state.character_job_id) {
+                        doc_state.character_marked_doc = None;
+                        doc_state.character_job_id = None;
+                    }
                 }
             }
         }
-        (st.marked_doc.is_some(), st.character_job_id.is_some(), st.speech_job_id.is_some())
+        (st.doc().marked_doc.is_some(), st.doc().character_job_id.is_some(), st.doc().speech_job_id.is_some())
     };
     if marked || character_marked || speech_armed_now {
         // 에이전트가 받는 순간 표시를 끄게 주기적으로 다시 그린다.
@@ -698,7 +711,16 @@ pub fn show_in_column(app: &mut PhotocraftApp, ui: &mut egui::Ui, column: egui::
     let has_doc = active.is_some();
     let (ref_count, reference_open, speech_armed, comfy_open, character_open, bridge_open) = shared
         .lock()
-        .map(|st| (st.references.iter().filter(|r| r.is_some()).count(), st.reference_open, st.speech_armed, st.comfy_open, st.character_open, st.bridge_open))
+        .map(|mut st| {
+            (
+                st.doc().references.iter().filter(|r| r.is_some()).count(),
+                st.reference_open,
+                st.doc().speech_armed,
+                st.comfy_open,
+                st.character_open,
+                st.bridge_open,
+            )
+        })
         .unwrap_or_default();
 
     let width = if iconic { column.width() } else { 40.0 };
@@ -1089,7 +1111,7 @@ fn show_character_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
     let pending_character = shared
         .lock()
         .ok()
-        .and_then(|st| st.character_job_id.clone())
+        .and_then(|mut st| st.doc().character_job_id.clone())
         .filter(|job_id| crate::agent_status::job_state(job_id).as_deref() == Some("marked"));
     let area = egui::Area::new(egui::Id::unique("photojanmang-character-panel")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         popup_frame(ui.style()).show(ui, |ui| {
@@ -1145,8 +1167,8 @@ fn show_character_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
             let _ = crate::agent_status::request_cancel(&job_id);
         }
         if let Ok(mut st) = shared.lock() {
-            st.character_marked_doc = None;
-            st.character_job_id = None;
+            st.doc().character_marked_doc = None;
+            st.doc().character_job_id = None;
             st.character_open = false;
         }
         app.ui.status = "Character mark cleared.".into();
@@ -1380,15 +1402,15 @@ fn decode_reference_thumb(bytes: &[u8]) -> Option<egui::ColorImage> {
 /// 슬롯의 미리보기 텍스처. 내용이 바뀐 프레임에만 디코딩한다.
 fn reference_thumb(ctx: &egui::Context, shared: &Arc<Mutex<StripState>>, slot: usize) -> Option<egui::TextureHandle> {
     let (key, bytes) = {
-        let st = shared.lock().ok()?;
-        let (name, bytes) = st.references.get(slot)?.as_ref()?;
-        let key = reference_key(name, bytes);
+        let mut st = shared.lock().ok()?;
+        let (name, bytes) = st.doc().references.get(slot)?.as_ref()?.clone();
+        let key = reference_key(&name, &bytes);
         if let Some((cached_key, tex)) = &st.reference_thumbs[slot]
             && *cached_key == key
         {
             return tex.clone();
         }
-        (key, bytes.clone())
+        (key, bytes)
     };
     let tex = decode_reference_thumb(&bytes).map(|img| ctx.load_texture(format!("photojanmang-ref-thumb-{slot}"), img, egui::TextureOptions::LINEAR));
     if let Ok(mut st) = shared.lock() {
@@ -1401,7 +1423,8 @@ fn reference_thumb(ctx: &egui::Context, shared: &Arc<Mutex<StripState>>, slot: u
 /// 칸을 누르면 파일 선택, 끌어다 놓아도 된다. ✕로 비운다.
 fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: egui::Rect, anchor_y: f32) {
     let shared = state(ctx);
-    let names: Vec<Option<String>> = shared.lock().map(|st| st.references.iter().map(|r| r.as_ref().map(|(n, _)| n.clone())).collect()).unwrap_or_default();
+    let names: Vec<Option<String>> =
+        shared.lock().map(|mut st| st.doc().references.iter().map(|r| r.as_ref().map(|(n, _)| n.clone())).collect()).unwrap_or_default();
     let width = 320.0;
     let height = shared.lock().map(|st| st.reference_panel_height).unwrap_or(0.0).max(620.0);
     let pos = popup_pos(ctx, column, width, height, anchor_y);
@@ -1471,10 +1494,10 @@ fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
                     && let Ok(mut st) = shared.lock()
                 {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "reference.png".into());
-                    st.references[slot] = Some((name, bytes));
+                    st.doc().references[slot] = Some((name, bytes));
                     st.last_reference_drop = Some((vec![path], std::time::Instant::now()));
-                    if let Some(job_id) = st.last_job_id.clone() {
-                        let refs = st.references.clone();
+                    if let Some(job_id) = st.doc().last_job_id.clone() {
+                        let refs = st.doc().references.clone();
                         let _ = crate::agent_status::attach_references(&job_id, &refs);
                     }
                 }
@@ -1492,16 +1515,17 @@ fn show_reference_panel(app: &mut PhotocraftApp, ctx: &egui::Context, column: eg
     if let Some(slot) = clear_slot
         && let Ok(mut st) = shared.lock()
     {
-        st.references[slot] = None;
+        st.doc().references[slot] = None;
         st.reference_thumbs[slot] = None;
     }
     if let Some(slot) = load_slot {
         let shared = shared.clone();
+        let doc_id = app.session.active().map(|st| st.doc.id.0).unwrap_or_default();
         let _ = app.pick_file_bytes_filtered(&["png", "jpg", "jpeg", "webp", "bmp", "gif"], move |_app, name, bytes| {
             if let Ok(mut st) = shared.lock() {
-                st.references[slot] = Some((name, bytes));
-                if let Some(job_id) = st.last_job_id.clone() {
-                    let refs = st.references.clone();
+                st.doc_for(doc_id).references[slot] = Some((name, bytes));
+                if let Some(job_id) = st.doc_for(doc_id).last_job_id.clone() {
+                    let refs = st.doc_for(doc_id).references.clone();
                     let _ = crate::agent_status::attach_references(&job_id, &refs);
                 }
             }

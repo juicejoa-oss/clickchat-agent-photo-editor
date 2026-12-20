@@ -9,11 +9,12 @@ output/<id>/status.json에 기록한다. 편집기의 "결과 가져오기"가
 result.json의 layerName으로 레이어를 만든다.
 
 사용 예:
-  # 가장 오래된 지목 1건 처리
-  photojanmang-agent.py --exchange D:\\muse1\\photojanmang \
-      --prompt "Add red-tinted sunglasses over her eyes" --label "선글라스 씌워줘"
-  # 지목 여러 건 + 지시 여러 개: 오래된 지목부터 순서대로 짝짓는다
-  photojanmang-agent.py --prompt "..." --prompt "..." --label "..." --label "..."
+  # 지시를 받으면 먼저 claim해 지시 큐에 기록한다 (최신 지목).
+  # 뒤 지시가 와도 앞 지시가 대체되지 않고 순서대로 처리된다.
+  photojanmang-agent.py --exchange D:\\muse1\\photojanmang --claim \
+      --prompt "Add red-tinted sunglasses over her eyes" --label "선글라스"
+  # 기록된 지시를 큐 순서대로 하나씩 처리한다
+  photojanmang-agent.py --process-queue
   # 다른 후보 뽑기 (시드 변경 재시도, 같은 output 폴더를 덮어쓰되
   # 재시도가 실패하면 이전 후보를 되돌린다)
   photojanmang-agent.py --job mark-... --retry
@@ -123,13 +124,144 @@ def write_json_atomic(path, obj):
 
 
 def layer_name(instruction, label=""):
-    """결과 레이어 이름: 사용자 지시(label 우선)를 짧게 자른 것."""
+    """결과 레이어 이름: 짧은 한국어 라벨(label)을 쓴다.
+
+    영어 프롬프트 앞부분이 이름이 되면 탭·레이어 목록이 길어져
+    사용자가 지적한 이름 길이 문제가 반복된다. 라벨이 없으면 지시를
+    24자까지만 쓴다 (호출 쪽에서 라벨을 요구한다).
+    """
     text = " ".join((label or instruction or "").split()).strip()
     if not text:
         return "뮤즈 결과"
-    if len(text) > 48:
-        text = text[:47].rstrip() + "…"
+    if len(text) > 24:
+        text = text[:23].rstrip() + "…"
     return text
+
+
+# ── 지시 큐 ─────────────────────────────────────────────────────────────────
+# 지목은 폴더에 쌓이고 지시는 채팅으로 따로 온다. 어느 지시가 어느
+# 지목인지 기록이 없으면, 지시를 겹쳐 받을 때 앞 지시가 뒤 지시로
+# 대체돼 사라진다 (2026-12-20 실기: 글씨 지시가 티셔츠 지시에 먹힘).
+# claim 순간 "이 지시 = 이 지목"을 큐 파일에 순서대로 기록하고,
+# 처리는 큐 순서대로 하나씩만 한다. 처리 중 새 지시가 claim되면
+# 큐 뒤에 붙어, 앞 작업이 끝난 뒤 같은 처리 루프가 이어서 집어간다.
+
+QUEUE_FILE = "instruction-queue.json"
+QUEUE_LOCK_STALE_MS = 60 * 60 * 1000
+
+
+def _queue_lock(exchange, name=".instruction-queue.lock"):
+    """큐 파일 갱신용 짧은 잠금. (token, path) 또는 (None, path)."""
+    exchange.mkdir(parents=True, exist_ok=True)
+    lock = exchange / name
+    token = uuid.uuid4().hex
+    for _ in range(50):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w") as f:
+                json.dump({"token": token, "pid": os.getpid(),
+                           "startedAtMs": now_ms()}, f)
+            return token, lock
+        except FileExistsError:
+            info = read_json(lock) or {}
+            started = info.get("startedAtMs") or 0
+            if started and now_ms() - started > QUEUE_LOCK_STALE_MS:
+                lock.unlink(missing_ok=True)
+                continue
+            time.sleep(0.1)
+    return None, lock
+
+
+def _queue_unlock(lock, token):
+    info = read_json(lock)
+    if token and info and info.get("token") == token:
+        lock.unlink(missing_ok=True)
+
+
+def load_instruction_queue(exchange):
+    data = read_json(exchange / QUEUE_FILE)
+    if isinstance(data, dict) and isinstance(data.get("entries"), list):
+        return data
+    return {"nextSeq": 1, "entries": []}
+
+
+def enqueue_instruction(exchange, job_id, instruction, label, retry=False,
+                        agent_name="일먕이"):
+    """지시를 큐 뒤에 기록한다. 같은 지목·같은 지시가 이미 대기/처리
+    중이면 새 항목을 만들지 않고 기존 항목을 돌려준다 (중복 claim 방지)."""
+    token, lock = _queue_lock(exchange)
+    if token is None:
+        raise JobError("instruction queue is busy; try again in a moment")
+    try:
+        queue = load_instruction_queue(exchange)
+        for entry in queue["entries"]:
+            if entry.get("jobId") == job_id \
+                    and entry.get("instruction") == instruction \
+                    and entry.get("state") in ("queued", "working"):
+                return entry
+        seq = int(queue.get("nextSeq") or 1)
+        queue["nextSeq"] = seq + 1
+        entry = {"seq": seq, "jobId": job_id, "instruction": instruction,
+                 "label": label, "retry": bool(retry), "state": "queued",
+                 "agentName": agent_name, "enqueuedAtMs": now_ms(),
+                 "error": None}
+        queue["entries"].append(entry)
+        # 끝난 항목은 최근 50개만 남긴다 (기록은 job.json에도 있다).
+        finished = [e for e in queue["entries"]
+                    if e.get("state") in ("done", "failed", "cancelled")]
+        if len(finished) > 50:
+            drop = {id(e) for e in finished[:-50]}
+            queue["entries"] = [e for e in queue["entries"]
+                                if id(e) not in drop]
+        write_json_atomic(exchange / QUEUE_FILE, queue)
+        return entry
+    finally:
+        _queue_unlock(lock, token)
+
+
+def update_queue_entry(exchange, seq, state, error=None):
+    token, lock = _queue_lock(exchange)
+    if token is None:
+        return
+    try:
+        queue = load_instruction_queue(exchange)
+        for entry in queue["entries"]:
+            if entry.get("seq") == seq:
+                entry["state"] = state
+                entry["error"] = error
+                entry["updatedAtMs"] = now_ms()
+        write_json_atomic(exchange / QUEUE_FILE, queue)
+    finally:
+        _queue_unlock(lock, token)
+
+
+def queued_entries(exchange):
+    queue = load_instruction_queue(exchange)
+    return sorted((e for e in queue["entries"]
+                   if e.get("state") == "queued"),
+                  key=lambda e: e.get("seq") or 0)
+
+
+def validate_editor_job(job_dir, meta):
+    """편집기가 만든 지목만 처리한다.
+
+    지목이 없는데 에이전트가 가짜 지목 폴더를 만들어 추측 좌표로
+    처리하는 일을 막는다 (2026-12-20 실기). 편집기 지목은 input.png와
+    mask.png, 문서 정보와 생성 시각을 항상 들고 있다.
+    """
+    job_id = meta.get("id") or job_dir.name
+    if not (job_dir / "input.png").is_file() \
+            or not (job_dir / "mask.png").is_file():
+        raise JobError(
+            f"job {job_id} has no input.png/mask.png: it is not an "
+            "editor mark. Ask the user to mark an area in PhotoJanMang "
+            "instead of inventing a mark folder.")
+    if not meta.get("documentName") or not meta.get("createdAtMs") \
+            or not isinstance(meta.get("bounds"), list):
+        raise JobError(
+            f"job {job_id} lacks editor mark fields "
+            "(documentName/createdAtMs/bounds); refusing to process a "
+            "hand-made mark. Ask the user to mark it in the editor.")
 
 
 def png_size(data):
@@ -184,7 +316,8 @@ class Status:
             self.write()
 
 
-def claim_only(exchange, job_dir, meta, agent_name="일먕이"):
+def claim_only(exchange, job_dir, meta, agent_name="일먕이",
+               instruction="", label="", retry=False):
     """지시를 받은 순간 작업을 집어간다 (생성은 하지 않는다).
 
     편집기 파란 체크는 queued/working이 기록되는 순간 풀린다. 에이전트가
@@ -194,23 +327,42 @@ def claim_only(exchange, job_dir, meta, agent_name="일먕이"):
     같은 방식으로 queued로 바꿔 대기열에 보이게 한다.
     """
     job_id = meta["id"]
+    validate_editor_job(job_dir, meta)
     if (job_dir / "cancel.json").is_file():
         raise JobError(f"job {job_id} was cancelled")
     state = meta.get("state", "marked")
     if state not in ("marked", "queued", "working", "done", "imported", "failed"):
         raise JobError(f"job {job_id} is '{state}' and cannot be claimed")
     now = now_ms()
+    # 지시를 큐에 먼저 기록한다. 이 기록이 있어야 뒤 지시가 와도
+    # 앞 지시가 대체되지 않고 순서대로 처리된다.
+    entry = None
+    if instruction.strip():
+        entry = enqueue_instruction(exchange, job_id, instruction.strip(),
+                                    label.strip(), retry=retry,
+                                    agent_name=agent_name)
+    waiting = queued_entries(exchange)
+    position = next((i + 1 for i, e in enumerate(waiting)
+                     if entry and e.get("seq") == entry.get("seq")), 1)
     meta = dict(meta)
     meta.update({"state": "queued", "claimedAtMs": now,
                  "claimedByName": agent_name, "error": None})
+    if entry:
+        meta.update({"instruction": entry["instruction"],
+                     "label": entry["label"],
+                     "queueSeq": entry["seq"]})
     write_json_atomic(job_dir / "job.json", meta)
     out_dir = exchange / "output" / job_id
     Status(out_dir, job_id,
            {"sourceJobId": job_id,
             "documentName": meta.get("documentName", ""),
+            "queuePosition": position,
+            "queueTotal": max(len(waiting), 1),
             "stage": f"Claimed by {agent_name}"},
            mirrors=[job_dir / "status.json"])
-    return {"jobId": job_id, "state": "queued", "claimedAtMs": now}
+    return {"jobId": job_id, "state": "queued", "claimedAtMs": now,
+            "queueSeq": entry.get("seq") if entry else None,
+            "queuePosition": position, "queueTotal": max(len(waiting), 1)}
 
 
 # ── ComfyUI 통신 ─────────────────────────────────────────────────────────────
@@ -1099,7 +1251,16 @@ def speech_prompt(prompt, meta, context_bounds=None):
     말풍선을 그리는 게 아니다. 지시가 말풍선을 말할 때만 그린다.
     글자는 번역하지 않고 그대로 조판한다."""
     text = prompt.strip()
-    wants_bubble = any(word in text.lower() for word in
+    lowered = text.lower()
+    # "말풍선을 그리지 마라" 같은 부정 지시는 말풍선 요청이 아니다.
+    # 단어만 보고 말풍선 프롬프트로 바꾸면 글씨 작업마다 함정에 걸린다.
+    negated = any(phrase in lowered for phrase in (
+        "말풍선 그리지", "말풍선을 그리지", "말풍선 넣지", "말풍선을 넣지",
+        "말풍선 없이", "말풍선은 그리지", "말풍선은 넣지",
+        "do not draw a speech bubble", "don't draw a speech bubble",
+        "no speech bubble", "without a speech bubble",
+        "not a speech bubble"))
+    wants_bubble = not negated and any(word in lowered for word in
                        ("말풍선", "speech bubble", "comic bubble"))
     if wants_bubble:
         instruction = (
@@ -1532,7 +1693,9 @@ def job_mode(args, meta, pad, rotate_deg):
     mode = str(meta.get("mode") or meta.get("kind") or meta.get("task") or "").lower()
     if mode == "character_sheet":
         return "character_sheet"
-    if mode in ("speech", "speech-bubble", "bubble", "text") or meta.get("textArea"):
+    # 지난 처리에서 job에 남은 mode=speech가 다음 작업에 새면 안 된다.
+    # 텍스트 위치(textBounds/textArea)가 실제로 붙은 지목만 speech다.
+    if meta.get("textArea") or _rect(meta.get("textBounds")):
         # 편집 지목에 텍스트 위치만 붙은 경우(bounds != textBounds)는
         # 한 번에 처리하는 edit다. 텍스트만 지목하면 speech 경로
         # (말풍선 강제 없는 텍스트 조판)를 쓴다.
@@ -1575,6 +1738,7 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
             "with the agent's own image tool and submit the PNG through "
             "the bridge result endpoint or output/<id>/result.png + "
             "result.json. Do not run the ComfyUI script for it.")
+    validate_editor_job(job_dir, meta)
     token = None
     status = None
     started = False
@@ -1601,10 +1765,12 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
         # 가져온 뒤에만 다시 뽑는 흐름이라, 편집기 상태 표시와 맞는다.
         output_id = job_id
         out_dir = exchange / "output" / output_id
-        # 재처리해도 레이어 이름은 그대로다. 편집기가 같은 지목의 이전
-        # 중간 결과 레이어를 새 결과로 교체하므로 이름에 시도 번호를
-        # 붙이면 정리 대상을 찾기 어렵고 레이어만 쌓인다.
+        # 재시도 후보는 이전 레이어를 지우지 않고 위에 쌓는다.
+        # 비교할 수 있어야 하므로 이름에 시도 번호를 붙인다 (편집기도
+        # attempt로 같은 규칙을 적용한다).
         name = layer_name(instruction, label)
+        if attempt > 1:
+            name = f"{name} ({attempt})"
         status = Status(out_dir, output_id,
                         {"sourceJobId": job_id, "attempt": attempt, "seed": seed,
                          "layerName": name, "instruction": instruction,
@@ -1833,7 +1999,7 @@ def process_one(exchange, job_dir, meta, instruction, label, seed, args,
                   "mode": mode, "canvas": canvas_geometry,
                   "instruction": instruction, "prompt": prompt,
                   "layerName": name, "seed": seed, "attempt": attempt,
-                  "replacePrevious": attempt > 1,
+                  "replacePrevious": False,
                   "referenceFile": reference_path.name if reference_path else None,
                   "megapixels": megapixels,
                   "seedvr": bool(getattr(args, "seedvr", False)
@@ -1915,24 +2081,112 @@ def load_retry_request(exchange, job_dir, meta, args):
     return {}
 
 
+def select_latest(jobs, states, document="", kind=""):
+    """조건에 맞는 가장 최근 지목. 옛 marked 잔재가 큐를 막지 않게
+    claim 기본값은 오래된 지목이 아니라 최신 지목이다. 문서·종류를
+    주면 그 문서·종류의 최신 지목만 집는다."""
+    candidates = [j for j in jobs if j[1].get("state") in states]
+    if document:
+        candidates = [j for j in candidates
+                      if j[1].get("documentName") == document]
+    if kind:
+        candidates = [j for j in candidates
+                      if str(j[1].get("kind") or "") == kind]
+    return candidates[-1:] if candidates else []
+
+
+def process_instruction_queue(exchange, args):
+    """큐에 기록된 지시를 순서대로 하나씩 처리한다.
+
+    처리 루프는 하나만 돈다. 이미 돌고 있으면 새 지시는 큐에 남아
+    있고, 돌던 루프가 앞 작업을 끝낸 뒤 이어서 집어간다. 그래서
+    지시를 겹쳐 받아도 앞 지시가 사라지지 않는다.
+    반환: (처리 결과 목록, 실패 수, 다른 루프가 처리 중인지)
+    """
+    token, lock = _queue_lock(exchange, ".instruction-queue-processing.lock")
+    if token is None:
+        return [], 0, True
+    results, failures = [], 0
+    try:
+        while True:
+            entries = queued_entries(exchange)
+            if not entries:
+                break
+            entry = entries[0]
+            jobs = list_jobs(exchange)
+            by_id = {meta["id"]: (d, meta) for d, meta in jobs}
+            if entry["jobId"] not in by_id:
+                update_queue_entry(exchange, entry["seq"], "failed",
+                                   "mark folder is gone")
+                failures += 1
+                results.append({"jobId": entry["jobId"], "state": "failed",
+                                "error": "mark folder is gone"})
+                continue
+            job_dir, meta = by_id[entry["jobId"]]
+            retry_requested = (job_dir / "retry.json").is_file()
+            effective_retry = bool(entry.get("retry")) or retry_requested
+            retry_req = load_retry_request(exchange, job_dir, meta, args) \
+                if effective_retry else {}
+            instruction = entry.get("instruction") or \
+                retry_req.get("prompt") or retry_req.get("instruction") or ""
+            label = entry.get("label") or retry_req.get("label") or \
+                meta.get("label") or ""
+            if args.seed is not None:
+                seed = args.seed
+            elif retry_req.get("seed") is not None:
+                seed = int(retry_req["seed"])
+            elif effective_retry:
+                seed = int(meta.get("seed") or 42) + int(meta.get("attempt") or 1)
+            else:
+                seed = 42
+            update_queue_entry(exchange, entry["seq"], "working")
+            try:
+                result = process_one(
+                    exchange, job_dir, meta, instruction.strip(), label,
+                    seed, args, retry=effective_retry,
+                    queue_position=1, queue_total=len(entries))
+                update_queue_entry(exchange, entry["seq"], "done")
+                results.append(result)
+            except JobError as e:
+                update_queue_entry(exchange, entry["seq"], "failed", str(e))
+                failures += 1
+                results.append({"jobId": entry["jobId"], "state": "failed",
+                                "error": str(e)})
+    finally:
+        _queue_unlock(lock, token)
+    return results, failures, False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exchange", default=r"D:\muse1\photojanmang")
     ap.add_argument("--prompt", action="append", default=[],
-                    help="English instruction, refined by the agent. Repeat "
-                         "to pair instructions with marks in order (oldest first).")
+                    help="English instruction, refined by the agent. Claim "
+                         "each instruction as it arrives; it is recorded "
+                         "in the instruction queue with its mark.")
     ap.add_argument("--label", action="append", default=[],
                     help="User's own words for the layer name, paired with --prompt")
     ap.add_argument("--prompts-file", default="",
                     help="JSON list of strings/{prompt,label} or one instruction per line")
     ap.add_argument("--job", action="append", default=[],
-                    help="mark id; repeat to pair with --prompt. Default: oldest marked")
+                    help="mark id; repeat to pair with --prompt. Default: latest marked")
     ap.add_argument("--seed", type=int, default=None,
                     help="default 42; for --retry, previous seed + attempt")
     ap.add_argument("--claim", action="store_true",
                     help="claim only: mark the job queued so the editor "
                          "clears its blue check, without generating. Run "
                          "this first when a chat instruction arrives")
+    ap.add_argument("--document", default="",
+                    help="only claim the latest mark of this document name")
+    ap.add_argument("--kind", default="",
+                    help="only claim the latest mark of this kind "
+                         "(e.g. character_sheet)")
+    ap.add_argument("--archive-stale-marked", type=float, default=0,
+                    metavar="HOURS",
+                    help="archive marked jobs older than HOURS with no "
+                         "queued instruction (files stay, state only)")
+    ap.add_argument("--process-queue", action="store_true",
+                    help="process queued instructions in order, one at a time")
     ap.add_argument("--agent-name", default="일먕이",
                     help="agent name recorded on claim")
     ap.add_argument("--retry", action="store_true",
@@ -1986,6 +2240,19 @@ def main():
 
     jobs = list_jobs(exchange)
     by_id = {meta["id"]: (d, meta) for d, meta in jobs}
+    if args.archive_stale_marked:
+        cutoff = now_ms() - int(args.archive_stale_marked * 3600 * 1000)
+        queued_ids = {e["jobId"] for e in queued_entries(exchange)}
+        archived = []
+        for job_dir, meta in jobs:
+            if meta.get("state") == "marked" \
+                    and (meta.get("createdAtMs") or 0) < cutoff \
+                    and meta["id"] not in queued_ids:
+                meta = dict(meta, state="archived", archivedAtMs=now_ms())
+                write_json_atomic(job_dir / "job.json", meta)
+                archived.append(meta["id"])
+        print(json.dumps({"archived": archived}, ensure_ascii=False))
+        return 0
     if args.force_unlock:
         for job_id in args.job:
             if job_id in by_id:
@@ -1998,125 +2265,162 @@ def main():
                     write_json_atomic(job_dir / "job.json", meta)
 
     if args.claim:
+        # 지시와 짧은 라벨을 claim 순간 큐에 기록한다. 기록이 없으면
+        # 뒤 지시가 앞 지시를 대체해 사라진다.
         if args.job:
             selected = []
             for job_id in args.job:
                 if job_id not in by_id:
                     print(json.dumps({"jobId": job_id, "state": "failed",
-                                      "error": "no such mark"}, ensure_ascii=False))
+                                      "error": "no such mark; ask the user "
+                                               "to mark it in the editor"},
+                                     ensure_ascii=False))
                     return 1
                 selected.append(by_id[job_id])
         elif args.retry:
-            done = [j for j in jobs if j[1].get("state") in
-                    ("done", "imported", "failed")]
-            selected = done[-1:]
+            selected = select_latest(
+                jobs, ("done", "imported", "failed", "queued"),
+                args.document, args.kind)
         else:
-            selected = [j for j in jobs if j[1].get("state") in
-                        ("marked", "queued")]
-            # 지시 하나에 지목 하나가 기본이다. 여러 지목을 한 번에
-            # 지시받았으면 --job을 반복해 명시한다.
-            selected = selected[:max(len(prompts), 1)]
+            selected = select_latest(jobs, ("marked", "queued"),
+                                     args.document, args.kind)
+            if len(prompts) > 1:
+                # 여러 지시를 한 번에 claim하면 최근 지목부터 거꾸로
+                # 짝짓지 않는다. --job으로 명시해야 순서가 안 꼬인다.
+                print(json.dumps(
+                    {"state": "failed",
+                     "error": "claim one instruction at a time, or repeat "
+                              "--job to pair each instruction with its mark"},
+                    ensure_ascii=False))
+                return 1
         if not selected:
-            print("no marked job to claim")
+            print(json.dumps(
+                {"state": "failed",
+                 "error": "no marked job to claim; ask the user to mark "
+                          "an area in the editor first"},
+                ensure_ascii=False))
             return 1
         failures = 0
-        for job_dir, meta in selected:
+        for index, (job_dir, meta) in enumerate(selected):
+            instruction = prompts[index] if index < len(prompts) else ""
+            label = labels[index] if index < len(labels) else ""
+            if not instruction.strip() and args.retry:
+                instruction = meta.get("instruction") or ""
+                label = label or meta.get("label") or ""
+            if not instruction.strip() \
+                    and str(meta.get("kind") or "") == "character_sheet":
+                instruction = "Character sheet"
+                label = label or "Character sheet"
+            if not instruction.strip() or not label.strip():
+                failures += 1
+                print(json.dumps(
+                    {"jobId": meta["id"], "state": "failed",
+                     "error": "claim needs --prompt and a short --label "
+                              "so the instruction is recorded in the queue"},
+                    ensure_ascii=False))
+                continue
             try:
-                print(json.dumps(claim_only(exchange, job_dir, meta,
-                                            args.agent_name),
-                                 ensure_ascii=False))
+                print(json.dumps(
+                    claim_only(exchange, job_dir, meta, args.agent_name,
+                               instruction=instruction, label=label,
+                               retry=args.retry),
+                    ensure_ascii=False))
             except JobError as e:
                 failures += 1
                 print(json.dumps({"jobId": meta["id"], "state": "failed",
                                   "error": str(e)}, ensure_ascii=False))
         return 1 if failures else 0
 
-    # 지시 짝 맞추기: 명시한 job 순서, 아니면 오래된 지목부터 지시 순서대로.
-    if args.job:
-        selected = []
-        for job_id in args.job:
-            if job_id not in by_id:
-                print(json.dumps({"jobId": job_id, "state": "failed",
-                                  "error": "no such mark"}, ensure_ascii=False))
-                return 1
-            selected.append(by_id[job_id])
-    elif args.retry:
-        # claim으로 queued가 된 재처리 작업도 집어간다 (attempt가 있으면
-        # 이전 시도가 있던 작업이다).
-        done = [j for j in jobs if j[1].get("state") in ("done", "imported", "failed")
-                or (j[1].get("state") == "queued" and j[1].get("attempt"))]
-        selected = done[-1:]  # 가장 최근에 끝난 지목의 다른 후보
-    else:
-        # claim 직후 queued 상태로 처리 단계에 들어온다.
-        selected = [j for j in jobs if j[1].get("state") in ("marked", "queued")]
-    if not selected:
-        print("no marked job" if not args.retry else "no finished job to retry")
-        return 1
-    count = max(len(prompts), 1) if not args.retry else 1
-    if args.job:
-        count = len(selected)
-    selected = selected[:count]
-    if len(prompts) > len(selected):
-        # 짝이 안 맞는 지시를 조용히 버리면 지시 누락을 모른다. 중단한다.
-        print(json.dumps({"state": "failed",
-                          "error": f"only {len(selected)} mark(s) for "
-                                   f"{len(prompts)} instruction(s); "
-                                   "extra instructions would be unpaired"},
-                         ensure_ascii=False))
-        return 1
-
-    failures = 0
-    for index, (job_dir, meta) in enumerate(selected):
-        # 편집기 Retry 버튼은 retry.json을 남기고 state를 marked로 되돌린다.
-        retry_requested = (job_dir / "retry.json").is_file()
-        effective_retry = args.retry or retry_requested
-        retry_req = load_retry_request(exchange, job_dir, meta, args) \
-            if (effective_retry or args.retry_file) else {}
-        instruction = (prompts[index] if index < len(prompts) else "") or \
-            retry_req.get("prompt") or retry_req.get("instruction") or \
-            (meta.get("instruction") if effective_retry else "") or ""
-        label = (labels[index] if index < len(labels) else "") or \
-            retry_req.get("label") or ""
-        if not instruction.strip() and str(meta.get("kind") or "") == "character_sheet":
-            instruction = "Character sheet"
-            label = label or "Character sheet"
-        if not instruction.strip():
-            # 편집기에도 이유가 보이게 상태 파일에 남긴다. job은 marked로
-            # 둬서 지시가 오면 그대로 집어간다.
-            reason = "no instruction (--prompt) for this mark"
-            out_dir = exchange / "output" / meta["id"]
-            try:
-                Status(out_dir, meta["id"],
-                       {"documentName": meta.get("documentName", "")},
-                       mirrors=[job_dir / "status.json"]).update(
-                           state="failed", stage="failed", error=reason)
-            except Exception:
-                pass
-            print(json.dumps({"jobId": meta["id"], "state": "failed",
-                              "error": reason}, ensure_ascii=False))
-            failures += 1
-            continue
-        if args.seed is not None:
-            seed = args.seed + index
-        elif retry_req.get("seed") is not None:
-            seed = int(retry_req["seed"])
-        elif effective_retry:
-            # 다른 후보: 이전 시드에서 바꿔 뽑는다.
-            seed = int(meta.get("seed") or 42) + int(meta.get("attempt") or 1)
+    # 처리도 큐를 거친다: 지시를 먼저 큐에 기록(claim)하고, 큐 순서대로
+    # 하나씩 처리한다. --process-queue만 주면 기록된 지시를 이어서 처리한다.
+    if prompts or args.job or args.retry:
+        if args.job:
+            selected = []
+            for job_id in args.job:
+                if job_id not in by_id:
+                    print(json.dumps({"jobId": job_id, "state": "failed",
+                                      "error": "no such mark; ask the user "
+                                               "to mark it in the editor"},
+                                     ensure_ascii=False))
+                    return 1
+                selected.append(by_id[job_id])
+        elif args.retry:
+            selected = select_latest(
+                jobs, ("done", "imported", "failed", "queued"),
+                args.document, args.kind)
         else:
-            seed = 42 + index
-        try:
-            result = process_one(exchange, job_dir, meta, instruction.strip(),
-                                 label, seed, args, retry=effective_retry,
-                                 queue_position=index + 1,
-                                 queue_total=len(selected))
-            print(json.dumps(result, ensure_ascii=False))
-        except JobError as e:
-            failures += 1
-            print(json.dumps({"jobId": meta["id"], "state": "failed",
-                              "error": str(e)}, ensure_ascii=False))
+            selected = select_latest(jobs, ("marked", "queued"),
+                                     args.document, args.kind)
+            if len(prompts) > 1 and not args.job:
+                print(json.dumps(
+                    {"state": "failed",
+                     "error": "one instruction at a time, or repeat --job "
+                              "to pair each instruction with its mark"},
+                    ensure_ascii=False))
+                return 1
+        if not selected:
+            print(json.dumps(
+                {"state": "failed",
+                 "error": "no marked job; ask the user to mark an area "
+                          "in the editor first"},
+                ensure_ascii=False))
+            return 1
+        if len(prompts) > len(selected):
+            print(json.dumps(
+                {"state": "failed",
+                 "error": f"only {len(selected)} mark(s) for "
+                          f"{len(prompts)} instruction(s); extra "
+                          "instructions would be unpaired"},
+                ensure_ascii=False))
+            return 1
+        for index, (job_dir, meta) in enumerate(selected):
+            retry_requested = (job_dir / "retry.json").is_file()
+            effective_retry = args.retry or retry_requested
+            retry_req = load_retry_request(exchange, job_dir, meta, args) \
+                if effective_retry else {}
+            instruction = (prompts[index] if index < len(prompts) else "") or \
+                retry_req.get("prompt") or retry_req.get("instruction") or \
+                (meta.get("instruction") if effective_retry else "") or ""
+            label = (labels[index] if index < len(labels) else "") or \
+                retry_req.get("label") or meta.get("label") or ""
+            if not instruction.strip() \
+                    and str(meta.get("kind") or "") == "character_sheet":
+                instruction = "Character sheet"
+                label = label or "Character sheet"
+            if not instruction.strip() or not label.strip():
+                print(json.dumps(
+                    {"jobId": meta["id"], "state": "failed",
+                     "error": "processing needs --prompt and a short "
+                              "--label so the instruction is recorded "
+                              "in the queue"},
+                    ensure_ascii=False))
+                return 1
+            try:
+                claim_only(exchange, job_dir, meta, args.agent_name,
+                           instruction=instruction, label=label,
+                           retry=effective_retry)
+            except JobError as e:
+                print(json.dumps({"jobId": meta["id"], "state": "failed",
+                                  "error": str(e)}, ensure_ascii=False))
+                return 1
+    elif not args.process_queue and not queued_entries(exchange):
+        print(json.dumps(
+            {"state": "failed",
+             "error": "no queued instruction; claim an instruction first"},
+            ensure_ascii=False))
+        return 1
+    results, failures, busy = process_instruction_queue(exchange, args)
+    if busy:
+        waiting = queued_entries(exchange)
+        print(json.dumps(
+            {"state": "queued", "queued": len(waiting),
+             "message": "another queue loop is processing; these "
+                        "instructions stay queued in order"},
+            ensure_ascii=False))
+        return 0
+    for result in results:
+        print(json.dumps(result, ensure_ascii=False))
     return 1 if failures else 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

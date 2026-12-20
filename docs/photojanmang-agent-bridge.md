@@ -47,9 +47,9 @@ true, "agentName": "..." }`.
 | `GET /muse/jobs` | All marked jobs with merged state (`marked`, `queued`, `working`, `done`, `failed`, `imported`, `cancelled`), progress percent, message and error. |
 | `GET /muse/jobs/<id>` | The full `job.json`, merged status, file list, and the local `inboxDir` / `outputDir` paths. |
 | `GET /muse/jobs/<id>/files/<name>` | `input.png`, `mask.png`, `job.json`, `speech.json`, `reference.json`, or a `reference*` image. |
-| `POST /muse/jobs/<id>/claim` | Claim a job as soon as the chat instruction arrives, before preparing anything: the editor clears its blue mark and shows the job as queued. Works for `marked` jobs and for reprocessing a `done`/`imported`/`failed` job. Body may carry `agent_name`. Grants a 30-minute lease; another agent claiming the same job gets `409`. Re-claiming renews the lease. Folder-flow agents do the same with `photojanmang-agent.py --claim`. |
+| `POST /muse/jobs/<id>/claim` | Claim a job as soon as the chat instruction arrives, before preparing anything: the editor clears its blue mark and shows the job as queued. Works for `marked` jobs and for reprocessing a `done`/`imported`/`failed` job. Body may carry `agent_name`, and should carry `instruction` plus a short `label`: the claim records "this instruction = this mark" in `instruction-queue.json`, in arrival order, so a later instruction never replaces an earlier one. Process queued instructions one at a time, in queue order. Grants a 30-minute lease; another agent claiming the same job gets `409`. Re-claiming renews the lease. Folder-flow agents do the same with `photojanmang-agent.py --claim`. |
 | `POST /muse/jobs/<id>/status` | Report progress: `{ "state": "working", "progressPercent": 42, "message": "Generating" }`. States: `queued`, `working`, `done`, `failed` (needs `error`), `cancelled`. Each report renews the lease. The editor shows the percent, message and failure reason. |
-| `POST /muse/jobs/<id>/result` | Submit the result: `{ "resultPngBase64": "...", "layerName": "...", "instruction": "..." }`. The bridge writes `output/<id>/result.png` + `result.json` (metadata inherited from `job.json`) and marks the job `done`; the editor imports it as a layer, or as a new document for a character sheet. |
+| `POST /muse/jobs/<id>/result` | Submit the result: `{ "resultPngBase64": "...", "layerName": "<short label>", "instruction": "..." }`. The bridge writes `output/<id>/result.png` + `result.json` (metadata inherited from `job.json`) and marks the job `done`; the editor imports it as a layer, or as a new document for a character sheet. |
 | `POST /muse/disconnect` | End the pairing (token required). |
 
 Rules that keep the queue honest:
@@ -58,6 +58,10 @@ Rules that keep the queue honest:
   result for it (`409` otherwise). Jobs claimed through the folder
   flow (no bridge claim recorded) are not blocked.
 - A cancelled job cannot be claimed.
+- Retry candidates stack as new layers above the previous result
+  (attempt number in the layer name) so they can be compared; they
+  never replace or delete the previous layer. Whole-document results
+  import as a full opaque layer, not a transparent diff layer.
 - Results must be PNG. Selection results are composited inside the
   marked area only, so pixels outside the mark stay untouched
   (feather edge default 0).

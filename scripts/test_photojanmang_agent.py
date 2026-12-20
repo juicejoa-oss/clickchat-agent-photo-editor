@@ -161,26 +161,95 @@ class CharacterSheetTest(unittest.TestCase):
                 "make it", "label", 1, None)
         self.assertIn("Agent image", str(caught.exception))
 
+    def make_mark(self, exchange, job_id, state="marked", created=1,
+                  document="a.png", kind=None):
+        job_dir = exchange / "inbox" / job_id
+        job_dir.mkdir(parents=True)
+        (job_dir / "input.png").write_bytes(b"\x89PNG")
+        (job_dir / "mask.png").write_bytes(b"\x89PNG")
+        meta = {"id": job_id, "state": state, "attempt": 1,
+                "documentName": document, "createdAtMs": created,
+                "bounds": [0, 0, 10, 10]}
+        if kind:
+            meta["kind"] = kind
+        (job_dir / "job.json").write_text(json.dumps(meta))
+        return job_dir, meta
+
     def test_claim_only_queues_marked_and_retry_jobs(self):
         # 지시를 받은 순간 claim하면 편집기 파란 체크가 풀린다.
         # 재처리(imported) 지시도 queued로 바뀌어 대기열에 보인다.
         with tempfile.TemporaryDirectory() as tmp:
             exchange = Path(tmp)
             for job_id, state in (("mark-1", "marked"), ("mark-2", "imported")):
-                job_dir = exchange / "inbox" / job_id
-                job_dir.mkdir(parents=True)
-                meta = {"id": job_id, "state": state, "attempt": 1,
-                        "documentName": "a.png"}
-                (job_dir / "job.json").write_text(json.dumps(meta))
-                out = agent.claim_only(exchange, job_dir, meta)
+                job_dir, meta = self.make_mark(exchange, job_id, state)
+                out = agent.claim_only(exchange, job_dir, meta,
+                                       instruction="do it", label="작업")
                 self.assertEqual(out["state"], "queued")
                 job = json.loads((job_dir / "job.json").read_text())
                 self.assertEqual(job["state"], "queued")
+                self.assertEqual(job["instruction"], "do it")
                 for status_path in (job_dir / "status.json",
                                     exchange / "output" / job_id / "status.json"):
                     status = json.loads(status_path.read_text())
                     self.assertEqual(status["state"], "queued")
                     self.assertIn("Claimed by", status["message"])
+
+    def test_instruction_queue_keeps_order_and_never_replaces(self):
+        # 지시를 겹쳐 받아도 앞 지시가 사라지지 않고 순서대로 남는다.
+        with tempfile.TemporaryDirectory() as tmp:
+            exchange = Path(tmp)
+            first_dir, first = self.make_mark(exchange, "mark-1", created=1)
+            second_dir, second = self.make_mark(exchange, "mark-2", created=2)
+            agent.claim_only(exchange, first_dir, first,
+                             instruction="gold text", label="금빛 글씨")
+            agent.claim_only(exchange, second_dir, second,
+                             instruction="change shirt", label="티셔츠 교체")
+            entries = agent.queued_entries(exchange)
+            self.assertEqual([e["instruction"] for e in entries],
+                             ["gold text", "change shirt"])
+            self.assertEqual([e["jobId"] for e in entries],
+                             ["mark-1", "mark-2"])
+            # 같은 지시 재claim은 중복 항목을 만들지 않는다.
+            agent.claim_only(exchange, first_dir, first,
+                             instruction="gold text", label="금빛 글씨")
+            self.assertEqual(len(agent.queued_entries(exchange)), 2)
+
+    def test_claim_selects_latest_mark_not_stale_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exchange = Path(tmp)
+            self.make_mark(exchange, "mark-old", created=1)
+            self.make_mark(exchange, "mark-new", created=2, document="b.png")
+            jobs = agent.list_jobs(exchange)
+            selected = agent.select_latest(jobs, ("marked", "queued"))
+            self.assertEqual(selected[0][1]["id"], "mark-new")
+            selected = agent.select_latest(jobs, ("marked", "queued"),
+                                           document="a.png")
+            self.assertEqual(selected[0][1]["id"], "mark-old")
+
+    def test_hand_made_mark_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exchange = Path(tmp)
+            job_dir = exchange / "inbox" / "mark-1-text3"
+            job_dir.mkdir(parents=True)
+            meta = {"id": "mark-1-text3", "state": "marked"}
+            with self.assertRaises(agent.JobError):
+                agent.claim_only(exchange, job_dir, meta,
+                                 instruction="text", label="글씨")
+
+    def test_speech_prompt_respects_negation(self):
+        meta = {"bounds": [0, 0, 100, 100],
+                "documentBounds": [0, 0, 200, 200]}
+        negated = agent.speech_prompt(
+            "포토잔망 최고 글씨를 넣어라. 말풍선을 그리지 마라.", meta)
+        self.assertNotIn("Draw one clean comic speech bubble", negated)
+        wanted = agent.speech_prompt("말풍선 안에 안녕이라고 써라", meta)
+        self.assertIn("Draw one clean comic speech bubble", wanted)
+
+    def test_layer_name_is_short(self):
+        self.assertLessEqual(
+            len(agent.layer_name("Edit only the marked outfit area " * 4)),
+            24)
+        self.assertEqual(agent.layer_name("prompt", "의상 교체"), "의상 교체")
 
     def test_minimax_text_encoder_selection(self):
         self.assertEqual(agent.minimax_clip_name("int8"),

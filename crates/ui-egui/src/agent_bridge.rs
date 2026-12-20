@@ -369,9 +369,10 @@ fn authorized(req: &Request, shared: &Arc<Mutex<BridgeState>>) -> bool {
     let Some(token) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) else { return false };
     let Ok(mut st) = shared.lock() else { return false };
     let presented = token_hash(token.trim());
-    let ok = st.token_hash.as_deref().is_some_and(|saved| {
-        saved.len() == presented.len() && saved.bytes().zip(presented.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
-    });
+    let ok = st
+        .token_hash
+        .as_deref()
+        .is_some_and(|saved| saved.len() == presented.len() && saved.bytes().zip(presented.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0);
     if ok {
         st.last_seen_at_ms = now_ms();
     }
@@ -618,6 +619,31 @@ fn agent_identity(shared: &Arc<Mutex<BridgeState>>) -> (String, String) {
     shared.lock().map(|st| (st.agent_id.clone().unwrap_or_default(), st.agent_name.clone().unwrap_or_else(|| "Agent".into()))).unwrap_or_default()
 }
 
+/// 지시를 지시 큐(instruction-queue.json)에 순서대로 기록한다.
+/// 스크립트 claim과 같은 파일·같은 규격이다. 뒤 지시가 앞 지시를
+/// 대체하지 않게, claim 순간 "이 지시 = 이 지목"을 남긴다.
+fn enqueue_instruction(exchange: &std::path::Path, job_id: &str, instruction: &str, label: &str, retry: bool, agent_name: &str) -> Option<u64> {
+    let path = exchange.join("instruction-queue.json");
+    let mut queue = read_json_file(&path).unwrap_or_else(|| json!({"nextSeq": 1, "entries": []}));
+    let entries = queue.get_mut("entries")?.as_array_mut()?;
+    if let Some(existing) = entries.iter().find(|e| {
+        e["jobId"].as_str() == Some(job_id) && e["instruction"].as_str() == Some(instruction) && matches!(e["state"].as_str(), Some("queued" | "working"))
+    }) {
+        return existing["seq"].as_u64();
+    }
+    let seq = queue["nextSeq"].as_u64().unwrap_or(1);
+    queue["nextSeq"] = json!(seq + 1);
+    if let Some(entries) = queue.get_mut("entries").and_then(Value::as_array_mut) {
+        entries.push(json!({
+            "seq": seq, "jobId": job_id, "instruction": instruction,
+            "label": label, "retry": retry, "state": "queued",
+            "agentName": agent_name, "enqueuedAtMs": now_ms(), "error": Value::Null,
+        }));
+    }
+    write_json_file(&path, &queue).ok()?;
+    Some(seq)
+}
+
 /// 작업을 집어간다. 지시를 받은 순간 claim하면 편집기 파란 체크가
 /// 바로 풀리고 대기열이 queued로 바뀐다. 재처리 지시(done/imported/
 /// failed)도 claim할 수 있다. 다른 에이전트가 리스를 쥐고 있으면
@@ -650,18 +676,37 @@ fn claim(req: &Request, exchange: &std::path::Path, id: &str, shared: &Arc<Mutex
     if dir.join("cancel.json").is_file() {
         return error_response(409, "Job was cancelled.");
     }
+    // 지시 큐 기록: instruction과 짧은 label이 오면 큐에 남긴다.
+    let instruction = body.get("instruction").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+    let label = body.get("label").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+    let retry = body.get("retry").and_then(Value::as_bool).unwrap_or(false);
+    let queue_seq = if instruction.is_empty() {
+        None
+    } else if label.is_empty() {
+        return error_response(400, "Claim with an instruction needs a short label for the layer name.");
+    } else {
+        enqueue_instruction(exchange, id, &instruction, &label, retry, &claimed_name)
+    };
     if let Some(obj) = job.as_object_mut() {
         obj.insert("state".into(), json!("queued"));
         obj.insert("claimedBy".into(), json!(agent_id));
         obj.insert("claimedByName".into(), json!(claimed_name));
         obj.insert("claimedAtMs".into(), json!(now));
         obj.insert("claimLeaseExpiresAtMs".into(), json!(now + CLAIM_LEASE_MS));
+        if !instruction.is_empty() {
+            obj.insert("instruction".into(), json!(instruction));
+            obj.insert("label".into(), json!(label));
+        }
+        if let Some(seq) = queue_seq {
+            obj.insert("queueSeq".into(), json!(seq));
+        }
         obj.remove("error");
     }
     if let Err(e) = write_json_file(&dir.join("job.json"), &job) {
         return error_response(500, &e);
     }
-    let status = json!({ "id": id, "state": "queued", "progressPercent": 0, "message": format!("Claimed by {claimed_name}"), "error": Value::Null, "updatedAtMs": now });
+    let status =
+        json!({ "id": id, "state": "queued", "progressPercent": 0, "message": format!("Claimed by {claimed_name}"), "error": Value::Null, "updatedAtMs": now });
     let _ = write_json_file(&dir.join("status.json"), &status);
     // output 쪽 옛 status(done 등)가 더 최근으로 읽히지 않게 같이 쓴다.
     let output_dir = exchange.join("output").join(id);
@@ -675,6 +720,7 @@ fn claim(req: &Request, exchange: &std::path::Path, id: &str, shared: &Arc<Mutex
             "ok": true,
             "job": job,
             "claimLeaseExpiresAtMs": now + CLAIM_LEASE_MS,
+            "queueSeq": queue_seq,
             "inboxDir": dir.to_string_lossy(),
             "outputDir": exchange.join("output").join(id).to_string_lossy(),
         }),
@@ -802,10 +848,14 @@ fn submit_result(req: &Request, exchange: &std::path::Path, id: &str, shared: &A
         "characterSheet": pick("characterSheet"),
         "mode": pick("mode"),
         "instruction": pick("instruction"),
-        "layerName": body.get("layerName").cloned().unwrap_or_else(|| json!(format!("{agent_name} result"))),
+        "label": pick("label"),
+        "layerName": body.get("layerName").and_then(Value::as_str)
+            .map(|name| name.chars().take(24).collect::<String>())
+            .map(Value::String)
+            .unwrap_or_else(|| pick("label")),
         "seed": pick("seed"),
         "attempt": attempt,
-        "replacePrevious": attempt > 1,
+        "replacePrevious": false,
         "agentName": agent_name,
         "createdAtMs": now,
     });
