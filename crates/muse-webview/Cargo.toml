@@ -11,5 +11,5 @@ description = "PhotoJanMang right-panel Muse webview (Windows WebView2 child win
 unsafe_code = "allow"
 
 [target.'cfg(windows)'.dependencies]
-wry = "0.48"
+wry = "0.58"
 raw-window-handle = "0.6"
